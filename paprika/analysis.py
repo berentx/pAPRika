@@ -15,6 +15,9 @@ from scipy.interpolate import Akima1DInterpolator
 from paprika.io import PaprikaDecoder, PaprikaEncoder
 from paprika.utils import check_unit
 
+# NumPy 2 renamed trapz -> trapezoid (trapz is gone in recent releases).
+_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+
 logger = logging.getLogger(__name__)
 
 
@@ -1844,7 +1847,7 @@ def ref_state_work(
             distance_unit
         )
 
-        return np.trapz(potential(arange, RT, fc, targ), arange)
+        return _trapezoid(potential(arange, RT, fc, targ), arange)
 
     # Angle Integration Function
     def ang_int(RT, fc, targ):
@@ -1855,7 +1858,7 @@ def ref_state_work(
         fc = fc.to(energy_unit / angle_unit**2)
         arange = (np.arange(0.0, np.pi, 0.00005) * openff_unit.radians).to(angle_unit)
 
-        return np.trapz(potential(arange, RT, fc, targ), arange)
+        return _trapezoid(potential(arange, RT, fc, targ), arange)
 
     # Torsion Integration Function
     def tors_int(RT, fc, targ):
@@ -1870,7 +1873,7 @@ def ref_state_work(
             * openff_unit.radians
         ).to(angle_unit)
 
-        return np.trapz(potential(arange, RT, fc, targ), arange)
+        return _trapezoid(potential(arange, RT, fc, targ), arange)
 
     # Distance restraint, r
     if None in [r_fc, r_tg]:
@@ -1994,8 +1997,8 @@ def integrate_bootstraps(x, ys, x_intp=None, matrix="full"):
             y_intp = intp_func(x_intp)
             #            for i in range(0, num_x):
             #                for j in range(i+1, num_x):
-            #                    int_matrix[i, j, cycle] = np.trapz( y_intp, x_intp )
-            int_matrix[0, num_x - 1, cycle] = np.trapz(y_intp, x_intp)
+            #                    int_matrix[i, j, cycle] = _trapezoid( y_intp, x_intp )
+            int_matrix[0, num_x - 1, cycle] = _trapezoid(y_intp, x_intp)
     else:
         for cycle in range(cycles):
             intp_func = Akima1DInterpolator(x, ys[cycle])
@@ -2006,7 +2009,7 @@ def integrate_bootstraps(x, ys, x_intp=None, matrix="full"):
                         continue
                     beg = x_idxs[i]
                     end = x_idxs[j]
-                    int_matrix[i, j, cycle] = np.trapz(y_intp[beg:end], x_intp[beg:end])
+                    int_matrix[i, j, cycle] = _trapezoid(y_intp[beg:end], x_intp[beg:end])
 
     # Setup matrices to store the average/sem values.
     # Is it bad that the default is 0.0 rather than None?
