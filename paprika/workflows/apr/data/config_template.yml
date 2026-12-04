@@ -91,6 +91,22 @@ ns_release: 2.0              # (release exists only with host_conformational)
 window_equil_ps: 500.0       # per-window restrained equilibration (ps, 2 fs)
 checkpoint_ps: 1000.0        # production checkpoint interval (ps)
 platform: CUDA               # CUDA | OpenCL | CPU | Reference
+# MD engine for equilibration + production: openmm (stock) | cupotential
+# (NVIDIA nv_openmm_plugin; needs explicit solvent, platform CUDA, the plugin
+# installed, and every box side >= 3 x 9 Å cutoff — checked at build and run,
+# with ~15 % allowance for the first-NPT compression of fresh boxes).
+engine: openmm
+
+# --- REST2 ramp along the pull (guest solute tempering, no exchange) --------
+# Pull windows run with the guest scaled to an effective temperature that
+# rises geometrically from temperature_K at p000 to rest2_max_temp_K over
+# rest2_ramp_windows windows, plateaus, and comes back down to temperature_K
+# at the last pull window. The scaling work (∫<dU/ds> ds, from dU/ds recorded
+# every frame) is added to the pull and reported as fe_rest2. Needs
+# >= 2*rest2_ramp_windows + 3 pull windows; explicit solvent only.
+rest2: false
+rest2_max_temp_K: 600.0
+rest2_ramp_windows: 3       # 3 → 300, 378, 476, 600 K
 
 # --- Dispatch -----------------------------------------------------------------
 cuda_gpus:
