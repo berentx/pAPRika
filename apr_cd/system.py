@@ -1,0 +1,154 @@
+"""
+Stage: build per-window OpenMM system.xml files.
+
+For each (tag, window) load the shared solvated.prmtop + the per-window
+system.pdb (snapshot from SMD for pull windows; equil-pdb for attach;
+last-pull for release). Apply phase-and-window-aware DAT restraints via
+paprika's apply_dat_restraint, plus positional restraints on dummies.
+Serialize to <tag>/windows/<w>/system.xml.
+
+Idempotent — skips if system.xml already exists.
+"""
+from __future__ import annotations
+
+import logging
+import os
+from pathlib import Path
+
+import openmm
+import openmm.app as app
+import openmm.unit as unit
+
+from paprika.io import load_restraints
+from paprika.restraints.restraints import create_window_list
+from paprika.restraints.openmm import apply_positional_restraints, apply_dat_restraint
+from paprika.restraints.amber import amber_restraint_line
+from paprika.restraints.utils import parse_window
+
+from _config import C, paths
+from restraints import setup_guest_wall_restraints
+
+
+logger = logging.getLogger('system')
+
+
+def _write_disang(window_dir: Path, window: str, all_restraints) -> None:
+    """Write AMBER NMR disang.rest for diagnostics + sander compatibility."""
+    out = window_dir / 'disang.rest'
+    with open(out, 'w') as f:
+        for r in all_restraints:
+            line = amber_restraint_line(r, window)
+            if line is not None:
+                f.write(line)
+
+
+def _build_window_system(prmtop_path: Path, pdb_path: Path,
+                         all_restraints, host_restraints, guest_restraints,
+                         static_restraints, wall_restraints, window: str,
+                         out_xml: Path) -> None:
+    """Build & serialize a single (window) system.xml."""
+    prmtop = app.AmberPrmtopFile(str(prmtop_path))
+    inpcrd = app.AmberInpcrdFile(str(pdb_path.with_suffix('.rst7')))
+
+    system = prmtop.createSystem(
+        nonbondedMethod=app.PME, nonbondedCutoff=0.9 * unit.nanometer,
+        constraints=app.HBonds, rigidWater=True)
+
+    # Dummy positional restraints
+    apply_positional_restraints(str(pdb_path), system, force_group=15)
+
+    window_number, phase = parse_window(window)
+
+    for r in static_restraints:
+        apply_dat_restraint(system, r, phase, window_number, force_group=10)
+    for r in guest_restraints:
+        apply_dat_restraint(system, r, phase, window_number, force_group=11)
+    for r in host_restraints:
+        apply_dat_restraint(system, r, phase, window_number, force_group=12)
+
+    # Attach-only auxiliary wall restraint. Constant force across attach
+    # windows (force_group=13 to keep separate from λ-scaled groups).
+    if phase == 'attach':
+        for r in wall_restraints:
+            apply_dat_restraint(system, r, 'attach', window_number, force_group=13)
+
+    out_xml.write_text(openmm.XmlSerializer.serialize(system))
+
+
+def stage_build_systems(tag: str) -> None:
+    """Build system.xml for every window of `tag`. Idempotent."""
+    P = paths()
+    T = P.tag(tag)
+
+    if not T.restraints_json.exists():
+        raise RuntimeError(f'[{tag}] restraints not yet built; run smd first')
+
+    all_restraints = load_restraints(filepath=str(T.restraints_json))
+    host_restraints  = load_restraints(filepath=str(T.host_restraints_json))
+    guest_restraints = load_restraints(filepath=str(T.guest_restraints_json))
+    # Static restraints = all − host − guest. Order in restraints.json matches
+    # the (static, host, guest) save order from smd.py.
+    n_g = len(guest_restraints)
+    n_h = len(host_restraints)
+    static_restraints = all_restraints[: len(all_restraints) - n_g - n_h]
+
+    window_list = create_window_list(guest_restraints)
+    logger.info(f'[{tag}] building {len(window_list)} window system.xml files')
+
+    # Optional attach-only (host_COM ↔ G1) upper-walls restraint. Built
+    # here (not in smd.py) so it never enters the SMD pull setup. Uses the
+    # host residue mask for group1 (→ pAPRika auto-promotes to centroid)
+    # and the G1 mask from the first guest restraint, which is the D1↔G1
+    # distance restraint by construction.
+    active_top = T.solvated_top
+    active_rst7 = T.solvated_rst7
+    logger.info(f'[{tag}] system.xml topology: {active_top.name}')
+
+    wall_restraints = []
+    if C.wall_enabled:
+        n_attach = len([w for w in window_list if w.startswith('a')])
+        host_mask = f':{C.host_resname}'
+        g1_mask = guest_restraints[0].mask2
+        import parmed as pmd
+        struct = pmd.load_file(str(active_top), str(active_rst7))
+        wall_restraints = setup_guest_wall_restraints(
+            struct, host_mask, g1_mask,
+            windows=[n_attach, len([w for w in window_list if w.startswith('p')]),
+                      len([w for w in window_list if w.startswith('r')])],
+            attach_fractions=[1.0] * n_attach,    # constant full force
+            r_wall=C.wall_distance_ang,
+            k_wall=C.wall_k)
+        logger.info(f'[{tag}] wall: host_COM↔G1 upper_walls r={C.wall_distance_ang:.1f} Å '
+                    f'k={C.wall_k:.1f} kcal/mol/Å² (attach windows only, λ-independent)')
+
+    n_built = 0
+    for w in window_list:
+        if w.startswith('r') and not (C.h1 and C.h2 and C.h3):
+            logger.info(f'[{tag}] skipping system.xml for {w} '
+                        f'(no host restraints — release contributes 0)')
+            continue
+        d = T.windows_dir / w
+        d.mkdir(parents=True, exist_ok=True)
+        out = d / 'system.xml'
+        if out.exists():
+            continue
+        pdb = d / 'system.pdb'
+        if not pdb.exists():
+            raise RuntimeError(f'[{tag}] window {w}: no system.pdb (smd '
+                               f'extraction missing?)')
+        # disang.rest carries wall too (only matters for attach windows).
+        all_for_disang = all_restraints + (wall_restraints if w.startswith('a')
+                                           else [])
+        _write_disang(d, w, all_for_disang)
+        # Pull windows (and release windows that reuse the last pull box) are
+        # translation-seeded and solvated in their OWN box → use the
+        # per-window topology. Attach windows reuse the shared bound box.
+        win_top = d / 'solvated.prmtop'
+        window_top = win_top if win_top.exists() else active_top
+        _build_window_system(window_top, pdb,
+                             all_restraints, host_restraints,
+                             guest_restraints, static_restraints,
+                             wall_restraints, w, out)
+        n_built += 1
+    logger.info(f'[{tag}] built {n_built}/{len(window_list)} new system.xml '
+                f'(skipped {len(window_list) - n_built} existing)')

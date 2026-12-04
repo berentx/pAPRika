@@ -1,0 +1,96 @@
+# apr_quad configuration — 4-orientation APR
+
+name: apr_quad
+
+# --- Inputs (paths relative to this file) ---
+host: host.sdf
+guest: guest.sdf
+complex: complex.pdb
+
+host_resname: MOL
+guest_resname: LIG
+
+# Guest anchor atoms (G1 closer to host face for cleanest pull direction)
+g1: O1
+g2: C4
+
+# Host anchor atoms; null = auto-pick from glucopyranose monomers (BCD)
+h1: null
+h2: null
+h3: null
+
+# --- APR pull schedule ---
+r0: 6.0                # initial D1-G1 distance (bound state)
+r1: 12.0               # final D1-G1 distance
+pull_offset: 0.5       # pull window spacing
+k_dist: 6.0            # kcal/mol/Å²
+k_angle: 100.0         # kcal/mol/rad²
+
+# --- Dummy geometry ---
+d0_ang: 6.0            # |z| of D1 from origin
+
+# --- Solvation ---
+margin_ang: 15.0
+guest_extent_ang: null # auto-compute
+ion_conc_m: 0.01
+
+# --- Equilibration ---
+equil_minimize_iter: 10000
+equil_nvt_ps: 100.0
+equil_npt_ps: 500.0
+equil_restraint_k: 5.0
+
+# --- SMD ---
+smd_velocity_nm_per_ns: 0.5
+smd_dcd_interval_ps: 10.0
+smd_extract_window_ps: 200.0
+
+# --- Production ---
+# Timestep is derived from use_hmr:
+#   true  → 4 fs (hydrogen mass repartitioned to ~3 amu during solvation)
+#   false → 2 fs (standard masses, HBond constraints + rigid water)
+use_hmr: true
+temperature_K: 300.0
+
+# --- GPU dispatch ---
+cuda_gpus:
+  - "0"
+mps_per_gpu: 1
+
+# --- Force field ---
+gaff: gaff2
+
+# --- Phase sharing (skip duplicate windows across tags) ---
+# Source-of-truth: source tags run fully; consumer tags reuse the source's
+# per-phase TI data and skip running those windows entirely. Saves ~21% of
+# simulation cost (60/284 windows). Set `share_phases: {}` to disable.
+#
+# Valid sharings (preserve correctness because masks/targets are identical
+# in the source's restraint setup):
+#   * release shared from uu → all 4 tags
+#     (only host conformational restraints contribute to release TI; their
+#     masks and targets are identical across tags; the unbound state is
+#     guest-far-from-host so the host equilibrates the same way regardless
+#     of which orientation it was pulled from)
+#   * attach shared within u-pair (uu→ud) and d-pair (du→dd)
+#     (same G1 mask within a pair, mirror-image dummy frame)
+# Attach across u/d-pairs (e.g., uu→du) is NOT sharable because G1 differs
+# (C4 vs O1).
+share_phases:
+  release:
+    ud: uu
+    du: uu
+    dd: uu
+  attach:
+    ud: uu
+    dd: du
+
+# --- Attach-phase guest wall (helps the flipped-orientation bound state) ---
+# When enabled, an upper-walls (host_COM ↔ G1) distance restraint is applied
+# during ALL attach windows at constant full force (NOT λ-scaled), and is
+# completely absent in pull/release. The wall keeps the guest from making
+# lateral excursions out of the cavity at low attach λ. Constant force →
+# ∂U/∂λ = 0 → no contribution to the TI integral.
+wall_enabled: false
+wall_distance_ang: 4.0   # Å, host_COM ↔ G1 threshold; U=0 below, harmonic above
+wall_k: 10.0             # kcal/mol/Å²
