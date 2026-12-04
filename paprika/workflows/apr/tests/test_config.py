@@ -164,21 +164,25 @@ def test_pull_schedule_distances():
 # ── the single host-conformational gate ─────────────────────────────────────
 
 
-def test_host_conf_gate_is_host_fc_only():
-    assert Config(host_fc=6.0, **ANCHORS).has_host_conformational()
-    assert not Config(host_fc=0.0, **ANCHORS).has_host_conformational()
+def test_host_conf_gate_is_the_explicit_flag():
+    # off by default even though host_fc has a non-zero default
+    assert not Config(**ANCHORS).has_host_conformational()
+    assert Config(host_conformational=True, **ANCHORS).has_host_conformational()
+    with pytest.raises(ConfigError, match="host_fc > 0"):
+        Config(host_conformational=True, host_fc=0.0, **ANCHORS).validate()
+    Config(host_conformational=True, **ANCHORS).validate()
 
 
-@pytest.mark.parametrize("host_fc, expect_release", [(0.0, False), (6.0, True)])
-def test_release_windows_dispatched_iff_host_fc(
-    tmp_path, monkeypatch, host_fc, expect_release
+@pytest.mark.parametrize("host_conf, expect_release", [(False, False), (True, True)])
+def test_release_windows_dispatched_iff_host_conformational(
+    tmp_path, monkeypatch, host_conf, expect_release
 ):
     monkeypatch.chdir(tmp_path)
     for w in ("a000", "p000", "r001"):
         d = tmp_path / "single" / "windows" / w
         d.mkdir(parents=True)
         (d / "system.xml").write_text("<System/>")
-    cfg = Config(tags=["single"], host_fc=host_fc, **ANCHORS)
+    cfg = Config(tags=["single"], host_conformational=host_conf, **ANCHORS)
     jobs = run._enumerate_jobs(cfg, ["single"], "all", 1.0)
     names = [w for _, w, _ in jobs]
     assert ("r001" in names) == expect_release

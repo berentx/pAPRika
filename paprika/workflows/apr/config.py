@@ -86,8 +86,11 @@ class Config:
     k_dist: float = 6.0  # kcal/mol/Å² — distance pull force constant (uniform fallback)
     k_angle: float = 100.0  # kcal/mol/rad² — guest angle restraints
     k_host_static: float = 20.0  # kcal/mol/Å² — D1↔H1 host-anchor distance
-    host_fc: float = 6.0  # kcal/mol/rad² — glycosidic dihedral force constant;
-    # 0.0 disables conformational restraints entirely
+    # Host conformational (glycosidic dihedral) restraints. Off by default.
+    # When on they are switched on during attach, held through pull and
+    # removed in the release phase, so enabling them adds release windows.
+    host_conformational: bool = False
+    host_fc: float = 6.0  # kcal/mol/rad² — used only if host_conformational
     # Must be 0: flat-bottom host dihedrals are not implemented correctly
     # (validation rejects > 0).
     host_fc_flat_width: float = 0.0
@@ -258,8 +261,10 @@ class Config:
                 "host_fc_flat_width > 0 is not supported (flat-bottom host "
                 "dihedral restraints are not implemented correctly); use 0"
             )
-        if self.host_fc < 0:
-            errors.append("host_fc must be >= 0")
+        if not isinstance(self.host_conformational, bool):
+            errors.append("host_conformational must be true or false")
+        elif self.host_conformational and not self.host_fc > 0:
+            errors.append("host_conformational: true needs host_fc > 0")
         errors += self._pull_schedule_errors()
         errors += self._share_phases_errors()
         if errors:
@@ -331,8 +336,9 @@ class Config:
 
     def has_host_conformational(self) -> bool:
         """THE gate for host conformational restraints and release windows:
-        both exist iff host_fc > 0."""
-        return float(self.host_fc) > 0.0
+        both exist iff `host_conformational: true` (validate() then requires
+        host_fc > 0)."""
+        return bool(self.host_conformational)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":

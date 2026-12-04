@@ -63,8 +63,11 @@ pull_schedule: null
 k_dist: 6.0                  # D1↔G1 distance (kcal/mol/Å²)
 k_angle: 100.0               # guest angles (kcal/mol/rad²)
 k_host_static: 20.0          # D1↔H1 host-anchor distance (kcal/mol/Å²)
-host_fc: 6.0                 # glycosidic dihedrals (kcal/mol/rad²); 0 = no host
-                             # conformational restraints and no release phase
+host_conformational: false   # true = restrain the host's glycosidic dihedrals:
+                             # on during attach, held through pull, removed in
+                             # an added release phase. Off = no release phase.
+host_fc: 6.0                 # their force constant (kcal/mol/rad²); used only
+                             # when host_conformational is true
 host_fc_flat_width: 0.0      # must be 0 (flat-bottom not supported)
 
 # --- Geometry / solvation -----------------------------------------------------
