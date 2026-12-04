@@ -1,0 +1,100 @@
+# APR (attach-pull-release) workflow configuration — all keys with defaults.
+#
+# Generate:   python -m paprika.workflows.apr.cli config --template
+# or detect:  python -m paprika.workflows.apr.cli config --host H --guest G [--complex C]
+# Unknown keys are an error. Relative paths resolve against this file's directory.
+
+# --- Inputs -----------------------------------------------------------------
+host: host.sdf               # host molecule (.sdf / .mol2)
+guest: guest.sdf             # guest molecule (.sdf / .mol2)
+complex: complex.pdb         # bound host-guest complex (any atom names)
+
+host_resname: MOL            # host residue name in the complex / topology
+guest_resname: LIG           # guest residue name (CHL → bundled Lipid21 cholesterol)
+
+# Optional explicit parameters: when both mol2 and frcmod are set, skip
+# antechamber / fragmenter / bundled q4md and use these files as-is.
+host_mol2: null
+host_frcmod: null
+guest_mol2: null
+guest_frcmod: null
+
+gaff: gaff2                  # leaprc.<gaff> and antechamber atom types (gaff / gaff2)
+
+# Extra tleap lines inserted after the `source` block of every tleap script
+# (e.g. addAtomTypes for non-GAFF host force fields). Use absolute paths.
+extra_leap_lines: []
+
+# --- Anchor atoms (atom NAMES as in the parametrized host/guest mol2) ---------
+# h1-h3 are required; `config --host ... --guest ...` detects them.
+h1: null
+h2: null
+h3: null
+g1: O1                       # guest anchor held at r0 from dummy D1
+g2: C4                       # second guest anchor (sets the guest axis)
+
+# --- Orientations -------------------------------------------------------------
+# uu/ud/du/dd: guest up/down (flipped) x pull up/down; their ΔG values are
+# Boltzmann-combined in analysis. single: g1/g2 exactly as given, no flip
+# (old apr/ behaviour).
+tags:
+  - ud
+  - dd
+# Exclude tags flagged as suspicious binding modes from the orientation average
+# (default: report the warning but keep them).
+exclude_flagged_tags: false
+# Reuse one tag's attach/release results for another: {phase: {consumer: source}}.
+# Only allowed when the restraints that change in that phase are identical.
+share_phases: {}
+
+# --- APR windows --------------------------------------------------------------
+attach_fractions: 0.00 0.40 0.80 1.60 2.40 4.00 5.50 8.65 11.80 18.10 24.40 37.00 49.60 74.80 100.00
+release_fractions: 0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 74.80 100.00
+r0: 6.0                      # D1↔G1 distance in the bound state / first pull target (Å)
+r1: 12.0                     # last pull target (Å)
+pull_offset: 0.5             # pull window spacing (Å)
+# Optional non-uniform pull spacing: contiguous zones starting at r0, e.g.
+#   pull_schedule:
+#     - {r_start: 6.0, r_end: 8.0, delta: 0.2}
+#     - {r_start: 8.0, r_end: 14.0, delta: 0.4}
+pull_schedule: null
+
+# --- Force constants ----------------------------------------------------------
+k_dist: 6.0                  # D1↔G1 distance (kcal/mol/Å²)
+k_angle: 100.0               # guest angles (kcal/mol/rad²)
+k_host_static: 20.0          # D1↔H1 host-anchor distance (kcal/mol/Å²)
+host_fc: 6.0                 # glycosidic dihedrals (kcal/mol/rad²); 0 = no host
+                             # conformational restraints and no release phase
+host_fc_flat_width: 0.0      # must be 0 (flat-bottom not supported)
+
+# --- Geometry / solvation -----------------------------------------------------
+d0_ang: 6.0                  # |z| offset of dummy D1 from G1 (Å)
+implicit: false              # true: GB (HCT), no water box, no barostat
+margin_ang: 15.0             # solvent margin added to the box (Å)
+ion_conc_m: 0.01             # NaCl concentration (M)
+
+# --- Equilibration (shared bound state, per tag) ------------------------------
+equil_minimize_iter: 10000
+equil_nvt_ps: 100.0
+equil_npt_ps: 500.0
+equil_restraint_k: 5.0       # guest heavy-atom positional restraint (kcal/mol/Å²)
+
+# --- Production ---------------------------------------------------------------
+use_hmr: true                # hydrogen mass repartitioning → 4 fs (else 2 fs)
+temperature_K: 300.0
+window_equil_ps: 500.0       # per-window restrained equilibration (ps, 2 fs)
+checkpoint_ps: 1000.0        # production checkpoint interval (ps)
+platform: CUDA               # CUDA | OpenCL | CPU | Reference
+
+# --- Dispatch -----------------------------------------------------------------
+cuda_gpus:
+  - "0"
+mps_per_gpu: 1               # concurrent jobs per GPU
+
+# --- Analysis -----------------------------------------------------------------
+analysis_seed: 42            # bootstrap / orientation-average random seed
+
+# --- Optional attach-phase guest wall (host centre ↔ G1, constant force) ------
+wall_enabled: false
+wall_distance_ang: 4.0
+wall_k: 10.0

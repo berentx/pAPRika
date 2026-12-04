@@ -25,6 +25,7 @@ from paprika.restraints.openmm import apply_positional_restraints
 from ..common.openmm_run import make_simulation
 from .config import Config
 from .paths import paths
+from .system import create_system
 
 logger = logging.getLogger("equil")
 
@@ -60,6 +61,28 @@ def _make_positional_restraint(
     return f
 
 
+def _box_lengths_angles(box_vectors) -> list:
+    """[a, b, c, alpha, beta, gamma] (Å, degrees) from OpenMM box vectors."""
+    import math
+
+    bv = np.array(
+        [[v.value_in_unit(unit.angstrom) for v in row] for row in box_vectors]
+    )
+    a, b, c = (float(np.linalg.norm(bv[i])) for i in range(3))
+
+    def ang(u, v, nu, nv):
+        return math.degrees(math.acos(np.clip(np.dot(u, v) / (nu * nv), -1, 1)))
+
+    return [
+        a,
+        b,
+        c,
+        ang(bv[1], bv[2], b, c),
+        ang(bv[0], bv[2], a, c),
+        ang(bv[0], bv[1], a, b),
+    ]
+
+
 def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     P = paths(cfg)
     T = P.tag(tag)
@@ -76,12 +99,7 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     struct = pmd.load_file(str(T.solvated_top), str(T.solvated_rst7), structure=True)
     positions_nm = np.array([[a.xx, a.xy, a.xz] for a in struct.atoms]) * 0.1
 
-    system = prmtop.createSystem(
-        nonbondedMethod=app.PME,
-        nonbondedCutoff=0.9 * unit.nanometer,
-        constraints=app.HBonds,
-        rigidWater=True,
-    )
+    system = create_system(cfg, prmtop)
 
     # Dummy positional restraints (paprika default — strong, keeps lab frame).
     apply_positional_restraints(str(T.solvated_pdb), system, force_group=15)
@@ -133,36 +151,27 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     logger.info(f"[{tag}]   NVT-restrained {cfg.equil_nvt_ps} ps ({nvt_steps} steps)")
     sim.step(nvt_steps)
 
-    barostat = openmm.MonteCarloBarostat(1.0 * unit.atmosphere, temp, 25)
-    system.addForce(barostat)
-    sim.context.reinitialize(preserveState=True)
-    logger.info(f"[{tag}]   NPT-restrained {cfg.equil_npt_ps} ps ({npt_steps} steps)")
-    sim.step(npt_steps)
+    if cfg.implicit:
+        logger.info(f"[{tag}]   implicit solvent: no NPT stage")
+    else:
+        barostat = openmm.MonteCarloBarostat(1.0 * unit.atmosphere, temp, 25)
+        system.addForce(barostat)
+        sim.context.reinitialize(preserveState=True)
+        logger.info(
+            f"[{tag}]   NPT-restrained {cfg.equil_npt_ps} ps ({npt_steps} steps)"
+        )
+        sim.step(npt_steps)
 
     state = sim.context.getState(
         getPositions=True, getVelocities=True, enforcePeriodicBox=False
     )
     positions = state.getPositions()
-    bv = state.getPeriodicBoxVectors()
-    bv_ang = np.array([[v.value_in_unit(unit.angstrom) for v in row] for row in bv])
-
     out = pmd.load_file(str(T.solvated_top))
     for i, atom in enumerate(out.atoms):
         p = positions[i].value_in_unit(unit.angstrom)
         atom.xx, atom.xy, atom.xz = p
-    a, b, c = (np.linalg.norm(bv_ang[i]) for i in range(3))
-    import math
-
-    alpha = math.degrees(
-        math.acos(np.clip(np.dot(bv_ang[1], bv_ang[2]) / (b * c), -1, 1))
-    )
-    beta = math.degrees(
-        math.acos(np.clip(np.dot(bv_ang[0], bv_ang[2]) / (a * c), -1, 1))
-    )
-    gamma = math.degrees(
-        math.acos(np.clip(np.dot(bv_ang[0], bv_ang[1]) / (a * b), -1, 1))
-    )
-    out.box = [a, b, c, alpha, beta, gamma]
+    if not cfg.implicit:
+        out.box = _box_lengths_angles(state.getPeriodicBoxVectors())
 
     # temp + rename: equil.{pdb,rst7} existing means equilibration finished.
     tmp_pdb = T.equil_pdb.with_name("equil_tmp.pdb")

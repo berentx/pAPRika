@@ -336,19 +336,15 @@ def _heavy_extent(
 def _compute_clearances(cfg: Config) -> tuple[float, float, float, dict]:
     """Compute per-axis tleap clearances. Returns (pad_x, pad_y, pad_z, info)."""
     P = paths(cfg)
-    # Use the uu/up vacuum complex as the geometric reference: extents are
-    # invariant under flip_guest + d0 sign, so any tag works.
-    ref_top = P.tag("uu").vac_top
-    ref_rst = P.tag("uu").vac_rst7
-    if not (ref_top.exists() and ref_rst.exists()):
-        # Fall back to whatever tag exists.
-        for tag in ("ud", "du", "dd"):
-            if P.tag(tag).vac_top.exists():
-                ref_top = P.tag(tag).vac_top
-                ref_rst = P.tag(tag).vac_rst7
-                break
-        else:
-            raise RuntimeError("no vacuum complex found; run build first")
+    # Geometric reference: the first built vacuum complex (preferring uu, as
+    # before). Extents are invariant under flip_guest + d0 sign, so any tag
+    # works.
+    for tag in ["uu"] + [t for t in list(cfg.tags) + list(TAGS) if t != "uu"]:
+        ref_top, ref_rst = P.tag(tag).vac_top, P.tag(tag).vac_rst7
+        if ref_top.exists() and ref_rst.exists():
+            break
+    else:
+        raise RuntimeError("no vacuum complex found; run build first")
 
     s = pmd.load_file(str(ref_top), str(ref_rst), structure=True)
     host_x, host_y, host_z = _heavy_extent(s, (cfg.host_resname,))
@@ -439,6 +435,9 @@ def stage_solvate(cfg: Config, tag: str) -> None:
         return
     if not T.vac_top.exists():
         raise RuntimeError(f"[{tag}] vacuum complex missing; run build first")
+    if cfg.implicit:
+        _prepare_implicit(cfg, tag)
+        return
 
     pad_x, pad_y, pad_z, info = _compute_clearances(cfg)
     pad = (pad_x, pad_y, pad_z)
@@ -462,3 +461,30 @@ def stage_solvate(cfg: Config, tag: str) -> None:
         label=f"[{tag}] ",
     )
     logger.info(f"[{tag}] solvated (use_hmr={cfg.use_hmr}) → {T.solvated_top}")
+
+
+def _prepare_implicit(cfg: Config, tag: str) -> None:
+    """Implicit-solvent mode: the 'solvated' files are the vacuum complex
+    with dummies (HMR applied if use_hmr), renamed into place prmtop last."""
+    import os
+    import shutil
+
+    from ..common.leap import repartition_hydrogen_mass
+
+    T = paths(cfg).tag(tag)
+    cd = T.complex_dir
+    tmp_top, tmp_rst, tmp_pdb = (
+        cd / f"implicit_tmp.{e}" for e in ("prmtop", "rst7", "pdb")
+    )
+    shutil.copy(T.vac_top, tmp_top)
+    shutil.copy(T.vac_rst7, tmp_rst)
+    pmd.load_file(str(tmp_top), str(tmp_rst)).save(str(tmp_pdb), overwrite=True)
+    if cfg.use_hmr:
+        repartition_hydrogen_mass(tmp_top)
+    os.replace(tmp_rst, T.solvated_rst7)
+    os.replace(tmp_pdb, T.solvated_pdb)
+    os.replace(tmp_top, T.solvated_top)
+    logger.info(
+        f"[{tag}] implicit solvent: no water box; system topology = vacuum "
+        f"complex (use_hmr={cfg.use_hmr}) → {T.solvated_top}"
+    )

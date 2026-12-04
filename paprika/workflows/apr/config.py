@@ -30,6 +30,9 @@ TAGS = {
     "ud": {"flip_guest": False, "d0_sign": +1},  # guest up,   pull down
     "du": {"flip_guest": True, "d0_sign": -1},  # guest down, pull up
     "dd": {"flip_guest": True, "d0_sign": +1},  # guest down, pull down
+    # Single-orientation mode (old apr/ behaviour): g1/g2 used exactly as
+    # given, no guest flip, dummies on the g1 side (d0 < 0).
+    "single": {"flip_guest": False, "d0_sign": -1},
 }
 
 
@@ -92,7 +95,11 @@ class Config:
     # Dummy geometry
     d0_ang: float = 6.0  # |z| of D1 from origin
 
-    # Solvation
+    # Solvation. implicit: true → no water box / ions / barostat; systems use
+    # GB (HCT) with no cutoff, as the old apr/ --implicit. In implicit mode
+    # <tag>/complex/solvated.* hold the UNSOLVATED complex (HMR applied if
+    # use_hmr) so every later stage reads the same file names.
+    implicit: bool = False
     margin_ang: float = 15.0
     ion_conc_m: float = 0.01
 

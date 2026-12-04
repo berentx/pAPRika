@@ -55,6 +55,23 @@ def _sync_pdb_box(pdb_path: Path, box_vectors) -> None:
     pdb_path.write_text("".join(out))
 
 
+def create_system(cfg: Config, prmtop: app.AmberPrmtopFile) -> openmm.System:
+    """OpenMM system for the complex: PME (0.9 nm) + rigid water in explicit
+    solvent; no cutoff + GB (HCT, as the old apr/ --implicit) in implicit."""
+    if cfg.implicit:
+        return prmtop.createSystem(
+            nonbondedMethod=app.NoCutoff,
+            constraints=app.HBonds,
+            implicitSolvent=app.HCT,
+        )
+    return prmtop.createSystem(
+        nonbondedMethod=app.PME,
+        nonbondedCutoff=0.9 * unit.nanometer,
+        constraints=app.HBonds,
+        rigidWater=True,
+    )
+
+
 def build_window_system(
     cfg: Config,
     prmtop_path: Path,
@@ -74,18 +91,13 @@ def build_window_system(
     and the window PDB's CRYST1 is synced to it.
     """
     prmtop = app.AmberPrmtopFile(str(prmtop_path))
-    inpcrd = app.AmberInpcrdFile(str(pdb_path.with_suffix(".rst7")))
-
-    system = prmtop.createSystem(
-        nonbondedMethod=app.PME,
-        nonbondedCutoff=0.9 * unit.nanometer,
-        constraints=app.HBonds,
-        rigidWater=True,
-    )
-    if inpcrd.boxVectors is None:
-        raise RuntimeError(f"{pdb_path.with_suffix('.rst7')} has no box")
-    system.setDefaultPeriodicBoxVectors(*inpcrd.boxVectors)
-    _sync_pdb_box(pdb_path, inpcrd.boxVectors)
+    system = create_system(cfg, prmtop)
+    if not cfg.implicit:
+        inpcrd = app.AmberInpcrdFile(str(pdb_path.with_suffix(".rst7")))
+        if inpcrd.boxVectors is None:
+            raise RuntimeError(f"{pdb_path.with_suffix('.rst7')} has no box")
+        system.setDefaultPeriodicBoxVectors(*inpcrd.boxVectors)
+        _sync_pdb_box(pdb_path, inpcrd.boxVectors)
 
     # Dummy positional restraints
     apply_positional_restraints(str(pdb_path), system, force_group=15)

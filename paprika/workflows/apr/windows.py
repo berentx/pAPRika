@@ -206,19 +206,21 @@ def _seed_pull_windows_by_translation(cfg: Config, tag: str, masks: dict) -> Non
 
     # Constant box for ALL windows (charged-guest finite-size offsets must
     # cancel in the TI integral — see build.solvate_window docstring).
-    box = target_box(cfg)
-    logger.info(
-        f"[{tag}] constant per-window box = "
-        f"{box[0]:.1f} x {box[1]:.1f} x {box[2]:.1f} Å"
-    )
+    box = None
+    if not cfg.implicit:
+        box = target_box(cfg)
+        logger.info(
+            f"[{tag}] constant per-window box = "
+            f"{box[0]:.1f} x {box[1]:.1f} x {box[2]:.1f} Å"
+        )
 
     pull_distances = cfg.pull_distances()
     for alpha, r_target in enumerate(pull_distances):
         out_dir = T.windows_dir / f"p{alpha:03d}"
         out_dir.mkdir(parents=True, exist_ok=True)
         if (out_dir / "system.rst7").exists() and (
-            out_dir / "solvated.prmtop"
-        ).exists():
+            cfg.implicit or (out_dir / "solvated.prmtop").exists()
+        ):
             continue
 
         # Translate only the guest along the pull axis so D1↔G1 == r_target.
@@ -230,6 +232,15 @@ def _seed_pull_windows_by_translation(cfg: Config, tag: str, masks: dict) -> Non
         model_pdb = out_dir / "apr.pdb"
         win.save(str(model_pdb), overwrite=True)
 
+        if cfg.implicit:
+            # Same topology for every window (complex/solvated.prmtop).
+            win.save(str(out_dir / "system.pdb"), overwrite=True)
+            win.save(str(out_dir / "system.rst7"), format="rst7", overwrite=True)
+            logger.info(
+                f"[{tag}]   p{alpha:03d}: guest translated {delta:+.2f} Å "
+                f"→ D1↔G1={r_target:.2f} Å (implicit solvent)"
+            )
+            continue
         solvate_window(cfg, T.complex_dir, model_pdb, out_dir, box=box)
         shutil.copy(out_dir / "solvated.pdb", out_dir / "system.pdb")
         shutil.copy(out_dir / "solvated.rst7", out_dir / "system.rst7")

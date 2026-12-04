@@ -129,13 +129,42 @@ def main(argv=None):
         "have their own production data on disk)",
     )
 
+    p_cfg = sub.add_parser(
+        "config",
+        help="write config.yml: the commented template (--template) or one "
+        "composed from --host/--guest",
+    )
+    p_cfg.add_argument(
+        "--template",
+        action="store_true",
+        help="write the fully commented template with defaults",
+    )
+    p_cfg.add_argument("--host", help="host molecule (.sdf/.mol2)")
+    p_cfg.add_argument("--guest", help="guest molecule (.sdf/.mol2)")
+    p_cfg.add_argument("--complex", help="bound complex PDB (residue names)")
+    p_cfg.add_argument("--host-resname")
+    p_cfg.add_argument("--guest-resname")
+    p_cfg.add_argument("--host-mol2", help="explicit host parameters (mol2)")
+    p_cfg.add_argument("--host-frcmod", help="explicit host parameters (frcmod)")
+    p_cfg.add_argument("--guest-mol2", help="explicit guest parameters (mol2)")
+    p_cfg.add_argument("--guest-frcmod", help="explicit guest parameters (frcmod)")
+    p_cfg.add_argument(
+        "-o",
+        "--output",
+        default="config.yml",
+        help="output path (default: ./config.yml)",
+    )
+    p_cfg.add_argument(
+        "--force", action="store_true", help="overwrite an existing output file"
+    )
+
     args = parser.parse_args(argv)
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
     try:
         _dispatch_command(args)
-    except (ConfigError, JobsFailed) as e:
+    except (ConfigError, JobsFailed, FileExistsError, FileNotFoundError) as e:
         logger.error(str(e))
         return 1
     except Exception as e:  # keep the traceback, but exit non-zero
@@ -144,7 +173,52 @@ def main(argv=None):
     return 0
 
 
+def _cmd_config(args) -> None:
+    from .compose import compose, write_template
+
+    out = Path(args.output)
+    if args.template:
+        if args.host or args.guest:
+            raise ConfigError("--template does not take --host/--guest")
+        write_template(out, force=args.force)
+        logger.info(f"wrote template {out}")
+        return
+    if not (args.host and args.guest):
+        raise ConfigError("config needs --template, or --host and --guest")
+
+    def opt(x):
+        return Path(x) if x else None
+
+    det = compose(
+        Path(args.host),
+        Path(args.guest),
+        out,
+        complex_pdb=opt(args.complex),
+        host_resname=args.host_resname,
+        guest_resname=args.guest_resname,
+        host_mol2=opt(args.host_mol2),
+        host_frcmod=opt(args.host_frcmod),
+        guest_mol2=opt(args.guest_mol2),
+        guest_frcmod=opt(args.guest_frcmod),
+        force=args.force,
+    )
+    print(
+        f"host:  route={det['host_route']}  monomers={det['n_monomers']}  "
+        f"resname={det['host_resname']}  net charge={det['host_charge']:+d}"
+    )
+    print(f"       h1/h2/h3 = {det['h1']} / {det['h2']} / {det['h3']}")
+    print(
+        f"guest: route={det['guest_route']}  resname={det['guest_resname']}  "
+        f"net charge={det['guest_charge']:+d}"
+    )
+    print(f"       g1/g2 = {det['g1']} / {det['g2']}")
+    print(f"wrote {out}")
+
+
 def _dispatch_command(args) -> None:
+    if args.cmd == "config":
+        _cmd_config(args)
+        return
     cfg = load_config(Path(args.config))
 
     # Apply CLI overrides

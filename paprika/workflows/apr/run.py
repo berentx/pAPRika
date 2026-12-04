@@ -36,6 +36,15 @@ logger = logging.getLogger("run")
 # healthy solvated windows here sit near -1.3e5 kJ/mol, and a stuck one stays at
 # 1e12+ and then NaNs a few hundred steps into equilibration.
 STUCK_ENERGY_KJ = 0.0
+# Implicit solvent (GB, no water) has no large negative solvent energy: a
+# healthy minimized host-guest complex sits at O(1e2-1e3) kJ/mol, so only a
+# clearly singular energy counts as stuck there.
+STUCK_ENERGY_KJ_IMPLICIT = 1.0e6
+
+
+def _stuck_threshold(sim) -> float:
+    periodic = sim.system.usesPeriodicBoundaryConditions()
+    return STUCK_ENERGY_KJ if periodic else STUCK_ENERGY_KJ_IMPLICIT
 
 
 def _nudge_clashes(positions_nm, topology, cutoff=0.15, target=0.16, passes=20):
@@ -90,7 +99,7 @@ def _minimize_with_clash_recovery(sim, window_dir: Path) -> None:
     tol = 1.0 * unit.kilojoules_per_mole / unit.nanometer
     sim.minimizeEnergy(tolerance=tol, maxIterations=10000)
     energy = sim.context.getState(getEnergy=True).getPotentialEnergy()
-    if energy < STUCK_ENERGY_KJ * unit.kilojoule_per_mole:
+    if energy < _stuck_threshold(sim) * unit.kilojoule_per_mole:
         return
 
     logger.warning(
@@ -108,7 +117,7 @@ def _minimize_with_clash_recovery(sim, window_dir: Path) -> None:
         f"[{window_dir.name}] clash nudge: {passes} passes, "
         f"max displacement {max_disp * 10:.2f} Å → E = {energy}"
     )
-    if energy >= STUCK_ENERGY_KJ * unit.kilojoule_per_mole:
+    if energy >= _stuck_threshold(sim) * unit.kilojoule_per_mole:
         raise RuntimeError(
             f"[{window_dir.name}] minimization still diverged after clash "
             f"nudge (E = {energy}); inspect system.pdb for a broken build"
