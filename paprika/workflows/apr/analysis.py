@@ -340,6 +340,9 @@ def _save_plots(tag: str, data: dict, outdir: Path) -> None:
     breakdown = data["breakdown"]
     convergence = data["convergence"]
     phases = [p for p in ("attach", "pull", "release") if p in breakdown]
+    if not phases:
+        logger.warning(f"[{tag}] no per-phase breakdown — skipping plots")
+        return
 
     # PMF + per-window SEM (one row per phase)
     fig, axes = plt.subplots(
