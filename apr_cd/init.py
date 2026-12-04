@@ -4,7 +4,6 @@ Top-level `init` orchestrator: runs shared param once, then dispatches
 the configured GPU pool.
 
 Pipeline: build → solvate → equil → smd → build_systems.
-(settle and reinit stages have been removed.)
 """
 from __future__ import annotations
 

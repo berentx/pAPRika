@@ -165,23 +165,6 @@ def _atom_pos(structure: pmd.Structure, atom_name: str,
     raise RuntimeError(f'atom {atom_name!r} not found in residue {rn!r}')
 
 
-def _flip_guest_180_about_x(structure: pmd.Structure, pivot_z: float) -> None:
-    """Rotate the guest 180° about the x-axis through (·, 0, pivot_z).
-
-    Map: (x, y, z) → (x, -y, 2·pivot_z - z). Host atoms are untouched.
-
-    With pivot_z = midpoint of G1-G2 in z, this swaps G1↔G2 along z while
-    leaving the host (and chirality — this is a rotation, not a reflection)
-    intact. After the swap, the atom that was 'config.g2' sits where
-    'config.g1' was; the swapped-anchor convention (g1=config.g2, g2=config.g1)
-    used by flipped tags then puts the new G1 at the same z as uu's G1.
-    Used for `du` and `dd` (flip_guest=True)."""
-    for atom in structure.atoms:
-        if atom.residue.name == C.guest_resname:
-            atom.xy = -atom.xy
-            atom.xz = 2.0 * pivot_z - atom.xz
-
-
 def _flip_guest_180_about_x_at_origin(structure: pmd.Structure) -> None:
     """Rotate ONLY the guest 180° about the x-axis through the origin.
     Map: (x, y, z) → (x, -y, -z) for guest atoms; host untouched.
@@ -255,7 +238,6 @@ def stage_build(tag: str, params: dict) -> None:
     T = P.tag(tag)
     if T.vac_top.exists() and T.vac_rst7.exists():
         logger.info(f'[{tag}] vac complex exists, skipping build')
-        _write_bound_state(tag)
         return
 
     T.complex_dir.mkdir(parents=True, exist_ok=True)
@@ -289,9 +271,8 @@ def stage_build(tag: str, params: dict) -> None:
     # origin in step 2, so this maps the guest to its mirror image through
     # the host's equatorial plane — relocating the polar head from one rim
     # to the OPPOSITE rim (primary→secondary). This is the correct
-    # secondary-face pose. (The earlier midpoint-pivot flip,
-    # `_flip_guest_180_about_x`, conserved the guest's own midpoint and
-    # left the head parked mid-cavity — wrong; see git history / plan.)
+    # secondary-face pose. (An earlier midpoint-pivot flip conserved the
+    # guest's own midpoint and left the head parked mid-cavity — wrong.)
     if flip:
         z1 = _guest_anchor_z(structure, C.g1)
         z2 = _guest_anchor_z(structure, C.g2)
@@ -329,40 +310,3 @@ def stage_build(tag: str, params: dict) -> None:
                      T.complex_dir, with_dummy=True)
     logger.info(f'[{tag}] vac complex with dummies built: {T.vac_top}')
 
-    # 7) Measure the bound-state D1-G1 distance from the just-built complex
-    # and write it to bound_state.json. smd.py reads this to auto-set r0.
-    _write_bound_state(tag)
-
-
-def _write_bound_state(tag: str) -> None:
-    """Measure D1↔G1 distance + dummy/guest z-coords in the post-build vac
-    complex and write to <tag>/complex/bound_state.json. Idempotent."""
-    import json
-    import numpy as np
-    from parmed.amber.mask import AmberMask
-
-    P = paths()
-    T = P.tag(tag)
-    out = T.complex_dir / 'bound_state.json'
-    if out.exists():
-        return
-    g1, _ = get_tag_anchors(tag)
-    s = pmd.load_file(str(T.vac_top), str(T.vac_rst7), structure=True)
-
-    g1_idx = list(AmberMask(s, f':{C.guest_resname}&@{g1}').Selected())
-    d1_idx = list(AmberMask(s, ':DM1').Selected())
-    if len(g1_idx) != 1 or len(d1_idx) != 1:
-        raise RuntimeError(f'[{tag}] failed to resolve D1 / G1 in vac '
-                           f'(D1={d1_idx}, G1={g1_idx})')
-    d1 = s.atoms[d1_idx[0]]
-    g1a = s.atoms[g1_idx[0]]
-    r0 = float(np.sqrt((d1.xx - g1a.xx) ** 2 +
-                        (d1.xy - g1a.xy) ** 2 +
-                        (d1.xz - g1a.xz) ** 2))
-
-    out.write_text(json.dumps({
-        'r0_measured': r0,
-        'd1': {'xx': d1.xx, 'xy': d1.xy, 'xz': d1.xz},
-        'g1': {'name': g1a.name, 'xx': g1a.xx, 'xy': g1a.xy, 'xz': g1a.xz},
-    }, indent=2))
-    logger.info(f'[{tag}] bound-state D1↔G1 = {r0:.3f} Å → {out}')

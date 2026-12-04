@@ -1,6 +1,4 @@
-# apr_quad configuration — 4-orientation APR
-
-name: apr_quad
+# APR (cyclodextrin) workflow configuration
 
 # --- Inputs (paths relative to this file) ---
 host: host.sdf
@@ -31,7 +29,6 @@ d0_ang: 6.0            # |z| of D1 from origin
 
 # --- Solvation ---
 margin_ang: 15.0
-guest_extent_ang: null # auto-compute
 ion_conc_m: 0.01
 
 # --- Equilibration ---
@@ -39,11 +36,6 @@ equil_minimize_iter: 10000
 equil_nvt_ps: 100.0
 equil_npt_ps: 500.0
 equil_restraint_k: 5.0
-
-# --- SMD ---
-smd_velocity_nm_per_ns: 0.5
-smd_dcd_interval_ps: 10.0
-smd_extract_window_ps: 200.0
 
 # --- Production ---
 # Timestep is derived from use_hmr:

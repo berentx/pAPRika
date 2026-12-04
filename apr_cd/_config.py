@@ -30,7 +30,6 @@ TAGS = {
 @dataclass
 class Config:
     # Inputs
-    name: str = 'apr_cd'
     host: str = 'host.sdf'
     guest: str = 'guest.sdf'
     complex: str = 'complex.pdb'
@@ -51,10 +50,8 @@ class Config:
                              '18.10 24.40 37.00 49.60 74.80 100.00')
     release_fractions: str = ('0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 '
                               '74.80 100.00')
-    r0: float = 6.0          # initial D1↔G1 distance (Å) — used by reinit to
-                             # place G1 exactly at r0 from D1 before SMD.
+    r0: float = 6.0          # initial D1↔G1 distance (Å) — first pull target
     r1: float = 12.0         # final D1↔G1 distance (Å)
-    r0_auto: bool = False    # legacy; unused when reinit is the r0-placement step
     pull_offset: float = 0.5 # pull window spacing (Å) — ignored when pull_schedule is set
 
     # Adaptive pull-window schedule (overrides r0/r1/pull_offset/k_dist for
@@ -84,7 +81,6 @@ class Config:
 
     # Solvation
     margin_ang: float = 15.0
-    guest_extent_ang: Optional[float] = None  # null = auto-compute
     ion_conc_m: float = 0.01
 
     # Equilibration
@@ -92,11 +88,6 @@ class Config:
     equil_nvt_ps: float = 100.0
     equil_npt_ps: float = 500.0
     equil_restraint_k: float = 5.0   # kcal/mol/Å² on heavy atoms
-
-    # SMD
-    smd_velocity_nm_per_ns: float = 0.5
-    smd_dcd_interval_ps: float = 10.0
-    smd_extract_window_ps: float = 200.0  # ±window for snapshot match
 
     # Production
     # HMR (hydrogen mass repartitioning) allows a 4 fs timestep by
@@ -177,19 +168,6 @@ class Config:
     wall_distance_ang: float = 4.0    # host_COM↔G1 threshold; U=0 below
     wall_k: float = 10.0              # kcal/mol/Å² (rk2 == rk3 → upper_walls)
 
-    # Settle: free-axis MD to find true bound-state depth (D1↔G1 unconstrained).
-    # Output: settle.{pdb,rst7} (solvated snapshot at equilibrium depth) and
-    # settle_r0.json (measured mean D1↔G1 distance, informational).
-    settle_ns: float = 1.0
-    settle_lower_wall: float = 4.0    # D1↔G1 lower-wall threshold (Å) — prevents collapse
-    settle_upper_wall: float = 14.0   # D1↔G1 upper-wall threshold (Å) — prevents exit
-    settle_cavity_k: float = 10.0     # kcal/mol/Å² for both axis walls
-
-    # Reinit: translate guest along pull axis to configured r0, re-solvate,
-    # then short solvent-relaxation equil. Output goes to <tag>/reinit/.
-    reinit_nvt_ps: float = 50.0
-    reinit_npt_ps: float = 200.0
-
     # Optional explicit parameter overrides — when set, skip antechamber /
     # fragmenter / bundled q4md and copy these files directly. Use to
     # reproduce a published setup with its exact charges and bonded params.
@@ -260,30 +238,6 @@ class TagPaths:
     def equil_pdb(self):  return self.base / 'equil.pdb'
     @property
     def equil_rst7(self): return self.base / 'equil.rst7'
-    @property
-    def settle_pdb(self):     return self.base / 'settle.pdb'
-    @property
-    def settle_rst7(self):    return self.base / 'settle.rst7'
-    @property
-    def settle_r0_json(self): return self.base / 'settle_r0.json'
-    @property
-    def settle_dcd(self):     return self.base / 'settle.dcd'
-    @property
-    def reinit_dir(self):            return self.base / 'reinit'
-    @property
-    def reinit_complex_dir(self):    return self.reinit_dir / 'complex'
-    @property
-    def reinit_solvated_top(self):   return self.reinit_complex_dir / 'solvated.prmtop'
-    @property
-    def reinit_solvated_rst7(self):  return self.reinit_complex_dir / 'solvated.rst7'
-    @property
-    def reinit_solvated_pdb(self):   return self.reinit_complex_dir / 'solvated.pdb'
-    @property
-    def reinit_equil_pdb(self):      return self.reinit_dir / 'equil.pdb'
-    @property
-    def reinit_equil_rst7(self):     return self.reinit_dir / 'equil.rst7'
-    @property
-    def pull_dcd(self):   return self.base / 'pull.dcd'
     @property
     def pull_done(self):  return self.base / 'pull.done'
     @property

@@ -136,67 +136,6 @@ def setup_host_conformational_restraints(structure, host_mask, monomers, host_mo
     return out
 
 
-def setup_settle_axis_walls(structure, D1, G1, windows, attach_fractions,
-                             r_lower, r_upper, k_wall):
-    """D1↔G1 axis confinement during free-axis settle stage.
-
-    Two constant (λ-independent) restraints on the D1↔G1 distance:
-      lower_walls: harmonic when D1-G1 < r_lower (prevents collapse toward D1)
-      upper_walls: harmonic when D1-G1 > r_upper (prevents exit through secondary face)
-    """
-    out = []
-    n_attach = len(attach_fractions)
-
-    # Lower wall — fires when D1-G1 < r_lower
-    r = restraints.DAT_restraint()
-    r.mask1, r.mask2 = D1, G1
-    r.topology = structure
-    r.auto_apr = False
-    r.continuous_apr = False
-    r.amber_index = False
-    r.attach['target']        = r_lower
-    r.attach['fraction_list'] = [1.0] * n_attach
-    r.attach['fc_final']      = k_wall
-    r.pull['target_initial']  = r_lower
-    r.pull['target_final']    = r_lower
-    r.pull['num_windows']     = windows[1]
-    r.pull['fc']              = 0.0
-    r.release['target']        = r_lower
-    r.release['fraction_list'] = [0.0] * n_attach
-    r.release['fc_final']      = 0.0
-    r.initialize()
-    # r2 > r3 → lower_walls: energy fires when CV < r2
-    # OpenFF Quantity required — apply_dat_restraint calls to_openmm() on these.
-    from openff.units import unit as openff_unit
-    r.custom_restraint_values['r2'] = r_lower * openff_unit.angstrom
-    r.custom_restraint_values['r3'] = 0.0 * openff_unit.angstrom
-    out.append(r)
-
-    # Upper wall — fires when D1-G1 > r_upper
-    r = restraints.DAT_restraint()
-    r.mask1, r.mask2 = D1, G1
-    r.topology = structure
-    r.auto_apr = False
-    r.continuous_apr = False
-    r.amber_index = False
-    r.attach['target']        = r_upper
-    r.attach['fraction_list'] = [1.0] * n_attach
-    r.attach['fc_final']      = k_wall
-    r.pull['target_initial']  = r_upper
-    r.pull['target_final']    = r_upper
-    r.pull['num_windows']     = windows[1]
-    r.pull['fc']              = 0.0
-    r.release['target']        = r_upper
-    r.release['fraction_list'] = [0.0] * n_attach
-    r.release['fc_final']      = 0.0
-    r.initialize()
-    # r2 < r3 → upper_walls: energy fires when CV > r3 (= r_upper from target)
-    r.custom_restraint_values['r2'] = 0.0 * openff_unit.angstrom
-    out.append(r)
-
-    return out
-
-
 def setup_guest_wall_restraints(structure, host_mask, G1,
                                  windows, attach_fractions,
                                  r_wall, k_wall):
