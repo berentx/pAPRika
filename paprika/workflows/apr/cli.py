@@ -3,29 +3,31 @@
 Run as ``python -m paprika.workflows.apr.cli <subcommand>`` (or through the
 ``apr/cli.py`` shim) from the project directory.
 """
+
 import argparse
 import logging
 from pathlib import Path
 
 from .config import TAGS, Config, load_config
 
-logger = logging.getLogger('apr')
+logger = logging.getLogger("apr")
 
 
 def _parse_tags(cfg: Config, s: str):
     """Resolve the --tag argument.
 
-      'all' → cfg.tags from config (defaults to all 4 if config doesn't set it)
-      'uu' or 'uu,du' → those exact tags (must be in TAGS)
+    'all' → cfg.tags from config (defaults to all 4 if config doesn't set it)
+    'uu' or 'uu,du' → those exact tags (must be in TAGS)
     """
-    if s == 'all':
-        enabled = list(getattr(cfg, 'tags', None) or TAGS.keys())
+    if s == "all":
+        enabled = list(getattr(cfg, "tags", None) or TAGS.keys())
         for t in enabled:
             if t not in TAGS:
-                raise SystemExit(f'config.tags has unknown tag: {t!r}; '
-                                 f'valid: {list(TAGS)}')
+                raise SystemExit(
+                    f"config.tags has unknown tag: {t!r}; " f"valid: {list(TAGS)}"
+                )
         return enabled
-    tags = s.split(',')
+    tags = s.split(",")
     for t in tags:
         if t not in TAGS:
             raise SystemExit(f'unknown tag: {t!r}; valid: {list(TAGS)} or "all"')
@@ -43,63 +45,87 @@ def stage_init(cfg: Config, args) -> None:
     P.root.mkdir(parents=True, exist_ok=True)
 
     # Shared parametrization (CPU, ~hours for big hosts but cached after).
-    logger.info('=== shared param ===')
+    logger.info("=== shared param ===")
     stage_param(cfg, P)
 
     # Per-tag init across the GPU pool.
     tags = args.tags
-    log_dir = P.root / 'logs'
-    logger.info(f'=== per-tag init (tags={tags}) ===')
+    log_dir = P.root / "logs"
+    logger.info(f"=== per-tag init (tags={tags}) ===")
     run_tag_pool(cfg, tags, log_dir)
 
     # Final summary
     for t in tags:
         T = P.tag(t)
         ok = T.pull_done.exists()
-        n_xml = len(list(T.windows_dir.glob('*/system.xml'))) \
-            if T.windows_dir.exists() else 0
-        logger.info(f'  [{t}] pull.done={ok}, system.xml={n_xml}')
+        n_xml = (
+            len(list(T.windows_dir.glob("*/system.xml")))
+            if T.windows_dir.exists()
+            else 0
+        )
+        logger.info(f"  [{t}] pull.done={ok}, system.xml={n_xml}")
 
 
 def main(argv=None):
-    logging.basicConfig(level=logging.INFO,
-                        format='[%(asctime)s] %(levelname)s %(name)s: %(message)s',
-                        datefmt='%H:%M:%S')
-    parser = argparse.ArgumentParser(description='APR free-energy workflow')
-    parser.add_argument('--config', default='config.yml',
-                        help='path to config.yml (default: ./config.yml)')
-    parser.add_argument('-v', '--verbose', action='store_true')
-    sub = parser.add_subparsers(dest='cmd', required=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    parser = argparse.ArgumentParser(description="APR free-energy workflow")
+    parser.add_argument(
+        "--config",
+        default="config.yml",
+        help="path to config.yml (default: ./config.yml)",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true")
+    sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_init = sub.add_parser('init', help='build, solvate, equil, seed windows '
-                                         'and build system.xml for each tag')
-    p_init.add_argument('--tag', default='all',
-                        help='comma list of tags or "all" (default: all)')
-    p_init.add_argument('--gpu', help='comma list of GPU indices (overrides cuda_gpus)')
-    p_init.add_argument('--mps-per-gpu', type=int,
-                        help='MPS slots per GPU (overrides config)')
+    p_init = sub.add_parser(
+        "init",
+        help="build, solvate, equil, seed windows " "and build system.xml for each tag",
+    )
+    p_init.add_argument(
+        "--tag", default="all", help='comma list of tags or "all" (default: all)'
+    )
+    p_init.add_argument("--gpu", help="comma list of GPU indices (overrides cuda_gpus)")
+    p_init.add_argument(
+        "--mps-per-gpu", type=int, help="MPS slots per GPU (overrides config)"
+    )
 
-    p_run = sub.add_parser('run', help='run minimize+equil+production for each '
-                                       '(tag, window)')
-    p_run.add_argument('--tag', default='all')
-    p_run.add_argument('--window', default='all',
-                       help='single window name (e.g., p005) or "all"')
-    p_run.add_argument('--ns', type=float, default=10.0,
-                       help='ns of production per window (default: 10, '
-                            'matches slochower SMIRNOFF arm)')
-    p_run.add_argument('--gpu', help='comma list of GPU indices')
-    p_run.add_argument('--mps-per-gpu', type=int)
-    p_run.add_argument('--no-share', action='store_true',
-                       help='disable phase sharing — dispatch all (tag, '
-                            'window) jobs even if they would normally be '
-                            'shared from another tag')
+    p_run = sub.add_parser(
+        "run", help="run minimize+equil+production for each " "(tag, window)"
+    )
+    p_run.add_argument("--tag", default="all")
+    p_run.add_argument(
+        "--window", default="all", help='single window name (e.g., p005) or "all"'
+    )
+    p_run.add_argument(
+        "--ns",
+        type=float,
+        default=10.0,
+        help="ns of production per window (default: 10, "
+        "matches slochower SMIRNOFF arm)",
+    )
+    p_run.add_argument("--gpu", help="comma list of GPU indices")
+    p_run.add_argument("--mps-per-gpu", type=int)
+    p_run.add_argument(
+        "--no-share",
+        action="store_true",
+        help="disable phase sharing — dispatch all (tag, "
+        "window) jobs even if they would normally be "
+        "shared from another tag",
+    )
 
-    p_ana = sub.add_parser('analysis', help='per-tag ΔG + orientation-averaged')
-    p_ana.add_argument('--tag', default='all')
-    p_ana.add_argument('--no-share', action='store_true',
-                       help='disable phase sharing — compute attach/release '
-                            'independently per tag (requires that all tags '
-                            'have their own production data on disk)')
+    p_ana = sub.add_parser("analysis", help="per-tag ΔG + orientation-averaged")
+    p_ana.add_argument("--tag", default="all")
+    p_ana.add_argument(
+        "--no-share",
+        action="store_true",
+        help="disable phase sharing — compute attach/release "
+        "independently per tag (requires that all tags "
+        "have their own production data on disk)",
+    )
 
     args = parser.parse_args(argv)
     if args.verbose:
@@ -108,24 +134,26 @@ def main(argv=None):
     cfg = load_config(Path(args.config))
 
     # Apply CLI overrides
-    if getattr(args, 'gpu', None):
-        cfg.cuda_gpus = args.gpu.split(',')
-    if getattr(args, 'mps_per_gpu', None):
+    if getattr(args, "gpu", None):
+        cfg.cuda_gpus = args.gpu.split(",")
+    if getattr(args, "mps_per_gpu", None):
         cfg.mps_per_gpu = args.mps_per_gpu
-    if getattr(args, 'no_share', False):
+    if getattr(args, "no_share", False):
         cfg.share_phases = {}
 
     args.tags = _parse_tags(cfg, args.tag)
 
-    if args.cmd == 'init':
+    if args.cmd == "init":
         stage_init(cfg, args)
-    elif args.cmd == 'run':
+    elif args.cmd == "run":
         from .run import stage_run
+
         stage_run(cfg, args)
-    elif args.cmd == 'analysis':
+    elif args.cmd == "analysis":
         from .analysis import stage_analysis
+
         stage_analysis(cfg, args)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

@@ -5,13 +5,15 @@ A :class:`Config` is loaded once from ``config.yml`` by the CLI and passed
 explicitly to every stage; dispatch workers receive it as a plain dict
 (:meth:`Config.to_dict`) and rebuild it with :meth:`Config.from_dict`.
 """
+
 from __future__ import annotations
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
 import yaml
+
 try:
     from yaml import CLoader as Loader
 except ImportError:
@@ -21,39 +23,44 @@ except ImportError:
 # 4 orientation tags. Each tag maps to (flip_guest, d0_sign).
 # d0 magnitude is cfg.d0_ang; sign comes from the table.
 TAGS = {
-    'uu': {'flip_guest': False, 'd0_sign': -1},   # guest up,   pull up   (default)
-    'ud': {'flip_guest': False, 'd0_sign': +1},   # guest up,   pull down
-    'du': {'flip_guest': True,  'd0_sign': -1},   # guest down, pull up
-    'dd': {'flip_guest': True,  'd0_sign': +1},   # guest down, pull down
+    "uu": {"flip_guest": False, "d0_sign": -1},  # guest up,   pull up   (default)
+    "ud": {"flip_guest": False, "d0_sign": +1},  # guest up,   pull down
+    "du": {"flip_guest": True, "d0_sign": -1},  # guest down, pull up
+    "dd": {"flip_guest": True, "d0_sign": +1},  # guest down, pull down
 }
 
 
 @dataclass
 class Config:
     # Inputs
-    host: str = 'host.sdf'
-    guest: str = 'guest.sdf'
-    complex: str = 'complex.pdb'
+    host: str = "host.sdf"
+    guest: str = "guest.sdf"
+    complex: str = "complex.pdb"
 
     # Resnames in the complex PDB
-    host_resname: str = 'MOL'
-    guest_resname: str = 'LIG'
+    host_resname: str = "MOL"
+    guest_resname: str = "LIG"
 
     # Anchor atom names
     h1: Optional[str] = None
     h2: Optional[str] = None
     h3: Optional[str] = None
-    g1: str = 'O1'
-    g2: str = 'C4'
+    g1: str = "O1"
+    g2: str = "C4"
 
     # APR window schedule
-    attach_fractions: str = ('0.00 0.40 0.80 1.60 2.40 4.00 5.50 8.65 11.80 '
-                             '18.10 24.40 37.00 49.60 74.80 100.00')
-    release_fractions: str = ('0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 '
-                              '74.80 100.00')
-    r0: float = 6.0          # initial D1↔G1 distance (Å) — first pull target
-    r1: float = 12.0         # final D1↔G1 distance (Å)
-    pull_offset: float = 0.5 # pull window spacing (Å) — ignored when pull_schedule is set
+    attach_fractions: str = (
+        "0.00 0.40 0.80 1.60 2.40 4.00 5.50 8.65 11.80 "
+        "18.10 24.40 37.00 49.60 74.80 100.00"
+    )
+    release_fractions: str = (
+        "0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 " "74.80 100.00"
+    )
+    r0: float = 6.0  # initial D1↔G1 distance (Å) — first pull target
+    r1: float = 12.0  # final D1↔G1 distance (Å)
+    pull_offset: float = (
+        0.5  # pull window spacing (Å) — ignored when pull_schedule is set
+    )
 
     # Adaptive pull-window schedule (overrides r0/r1/pull_offset/k_dist for
     # pull windows when set). List of zone dicts, each with:
@@ -69,16 +76,18 @@ class Config:
     pull_schedule: Optional[List] = None
 
     # Force constants
-    k_dist: float = 6.0          # kcal/mol/Å² — distance pull force constant (uniform fallback)
-    k_angle: float = 100.0       # kcal/mol/rad² — guest angle restraints
+    k_dist: float = 6.0  # kcal/mol/Å² — distance pull force constant (uniform fallback)
+    k_angle: float = 100.0  # kcal/mol/rad² — guest angle restraints
     k_host_static: float = 20.0  # kcal/mol/Å² — D1↔H1 host-anchor distance
-    host_fc: float = 6.0              # kcal/mol/rad² — glycosidic dihedral force constant;
-                                     # 0.0 disables conformational restraints entirely
-    host_fc_flat_width: float = 0.0  # half-width (°) of flat-bottom region for glycosidic
-                                     # dihedrals; 0 = pure harmonic (legacy behaviour)
+    host_fc: float = 6.0  # kcal/mol/rad² — glycosidic dihedral force constant;
+    # 0.0 disables conformational restraints entirely
+    host_fc_flat_width: float = (
+        0.0  # half-width (°) of flat-bottom region for glycosidic
+    )
+    # dihedrals; 0 = pure harmonic (legacy behaviour)
 
     # Dummy geometry
-    d0_ang: float = 6.0      # |z| of D1 from origin
+    d0_ang: float = 6.0  # |z| of D1 from origin
 
     # Solvation
     margin_ang: float = 15.0
@@ -88,7 +97,7 @@ class Config:
     equil_minimize_iter: int = 10000
     equil_nvt_ps: float = 100.0
     equil_npt_ps: float = 500.0
-    equil_restraint_k: float = 5.0   # kcal/mol/Å² on heavy atoms
+    equil_restraint_k: float = 5.0  # kcal/mol/Å² on heavy atoms
 
     # Production
     # HMR (hydrogen mass repartitioning) allows a 4 fs timestep by
@@ -100,7 +109,7 @@ class Config:
     temperature_K: float = 300.0
 
     # GPU dispatch
-    cuda_gpus: List[str] = field(default_factory=lambda: ['0'])
+    cuda_gpus: List[str] = field(default_factory=lambda: ["0"])
     mps_per_gpu: int = 1
 
     # Which orientations to actually run. The two-orientation protocol
@@ -113,7 +122,7 @@ class Config:
     # solvated per-window (see windows.py) — no SMD.
     #   [uu]          — single natural orientation only
     #   [ud, dd]      — two-orientation protocol (default)
-    tags: List[str] = field(default_factory=lambda: ['ud', 'dd'])
+    tags: List[str] = field(default_factory=lambda: ["ud", "dd"])
 
     # Whether the suspicious-binding-mode heuristic in analysis may *exclude*
     # a tag from the orientation average. With translation-seeded pulls the
@@ -124,7 +133,7 @@ class Config:
     exclude_flagged_tags: bool = False
 
     # Force field
-    gaff: str = 'gaff2'
+    gaff: str = "gaff2"
 
     # Extra tleap lines injected into EVERY tleap script (vacuum build,
     # dummy build, shared solvation and per-window solvation), right after
@@ -152,10 +161,12 @@ class Config:
     # mask differs (C4 vs O1).
     # This is analysis-side substitution only — all tags still run their
     # own simulations. Set to {} to disable.
-    share_phases: dict = field(default_factory=lambda: {
-        'release': {'ud': 'uu', 'du': 'uu', 'dd': 'uu'},
-        'attach':  {'ud': 'uu', 'dd': 'du'},
-    })
+    share_phases: dict = field(
+        default_factory=lambda: {
+            "release": {"ud": "uu", "du": "uu", "dd": "uu"},
+            "attach": {"ud": "uu", "dd": "du"},
+        }
+    )
 
     # Optional attach-phase guest wall restraint. When `wall_enabled`, an
     # upper-walls (host_COM ↔ G1) distance restraint is applied during ALL
@@ -166,20 +177,20 @@ class Config:
     # a D1↔G1 wall would miss). Force is constant across all attach
     # windows so ∂U/∂λ = 0 → contributes nothing to the TI integral.
     wall_enabled: bool = False
-    wall_distance_ang: float = 4.0    # host_COM↔G1 threshold; U=0 below
-    wall_k: float = 10.0              # kcal/mol/Å² (rk2 == rk3 → upper_walls)
+    wall_distance_ang: float = 4.0  # host_COM↔G1 threshold; U=0 below
+    wall_k: float = 10.0  # kcal/mol/Å² (rk2 == rk3 → upper_walls)
 
     # Optional explicit parameter overrides — when set, skip antechamber /
     # fragmenter / bundled q4md and copy these files directly. Use to
     # reproduce a published setup with its exact charges and bonded params.
     # Paths are relative to the project root (config.yml's directory).
-    host_mol2: 'Optional[str]' = None
-    host_frcmod: 'Optional[str]' = None
-    guest_mol2: 'Optional[str]' = None
-    guest_frcmod: 'Optional[str]' = None
+    host_mol2: "Optional[str]" = None
+    host_frcmod: "Optional[str]" = None
+    guest_mol2: "Optional[str]" = None
+    guest_frcmod: "Optional[str]" = None
 
     @classmethod
-    def from_yaml(cls, path: Path) -> 'Config':
+    def from_yaml(cls, path: Path) -> "Config":
         with open(path) as f:
             data = yaml.load(f, Loader=Loader) or {}
         # Filter to known fields so unknown keys don't crash
@@ -188,7 +199,7 @@ class Config:
         return cls(**data)
 
     @classmethod
-    def from_dict(cls, d: dict) -> 'Config':
+    def from_dict(cls, d: dict) -> "Config":
         return cls(**d)
 
     def to_dict(self) -> dict:
@@ -203,9 +214,9 @@ class Config:
         return 0.004 if self.use_hmr else 0.002
 
 
-def load_config(path: Path = Path('config.yml')) -> Config:
+def load_config(path: Path = Path("config.yml")) -> Config:
     """Load a :class:`Config` from a YAML file."""
     path = Path(path)
     if not path.exists():
-        raise SystemExit(f'config.yml not found at {path.resolve()}')
+        raise SystemExit(f"config.yml not found at {path.resolve()}")
     return Config.from_yaml(path)

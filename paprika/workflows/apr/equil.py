@@ -6,6 +6,7 @@ solvent + ions relax around it; dummy atoms are restrained at all times by
 the standard paprika positional restraints (applied later in production
 too). Output: <tag>/equil.{pdb,rst7}.
 """
+
 from __future__ import annotations
 
 import logging
@@ -24,8 +25,7 @@ from paprika.restraints.openmm import apply_positional_restraints
 from .config import Config
 from .paths import paths
 
-
-logger = logging.getLogger('equil')
+logger = logging.getLogger("equil")
 
 
 def _heavy_guest_indices(cfg: Config, struct: pmd.Structure) -> list[int]:
@@ -35,48 +35,52 @@ def _heavy_guest_indices(cfg: Config, struct: pmd.Structure) -> list[int]:
     # only"), which left the αCD rigid going into the attach phase and biased
     # the attach ΔG vs the validated paprika reference (which never
     # positionally restrains the host).
-    return [i for i, a in enumerate(struct.atoms)
-            if a.residue.name == cfg.guest_resname
-            and a.atomic_number > 1]
+    return [
+        i
+        for i, a in enumerate(struct.atoms)
+        if a.residue.name == cfg.guest_resname and a.atomic_number > 1
+    ]
 
 
-def _make_positional_restraint(positions_nm: np.ndarray,
-                               atom_idxs: list[int],
-                               k_kcal_per_mol_A2: float) -> openmm.CustomExternalForce:
+def _make_positional_restraint(
+    positions_nm: np.ndarray, atom_idxs: list[int], k_kcal_per_mol_A2: float
+) -> openmm.CustomExternalForce:
     f = openmm.CustomExternalForce("k_eq*((x-x0)^2 + (y-y0)^2 + (z-z0)^2)")
     f.addGlobalParameter(
-        'k_eq',
-        k_kcal_per_mol_A2 * unit.kilocalories_per_mole / unit.angstrom**2)
-    f.addPerParticleParameter('x0')
-    f.addPerParticleParameter('y0')
-    f.addPerParticleParameter('z0')
+        "k_eq", k_kcal_per_mol_A2 * unit.kilocalories_per_mole / unit.angstrom**2
+    )
+    f.addPerParticleParameter("x0")
+    f.addPerParticleParameter("y0")
+    f.addPerParticleParameter("z0")
     for i in atom_idxs:
-        f.addParticle(int(i), [positions_nm[i, 0],
-                               positions_nm[i, 1],
-                               positions_nm[i, 2]])
+        f.addParticle(
+            int(i), [positions_nm[i, 0], positions_nm[i, 1], positions_nm[i, 2]]
+        )
     return f
 
 
-def stage_equil(cfg: Config, tag: str, gpu_index: str = '0') -> None:
+def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     P = paths(cfg)
     T = P.tag(tag)
     if T.equil_pdb.exists() and T.equil_rst7.exists():
-        logger.info(f'[{tag}] equil exists, skipping')
+        logger.info(f"[{tag}] equil exists, skipping")
         return
     if not T.solvated_top.exists():
-        raise RuntimeError(f'[{tag}] solvated.prmtop missing; run solvate first')
+        raise RuntimeError(f"[{tag}] solvated.prmtop missing; run solvate first")
 
-    logger.info(f'[{tag}] equilibration on GPU {gpu_index}')
+    logger.info(f"[{tag}] equilibration on GPU {gpu_index}")
 
     prmtop = app.AmberPrmtopFile(str(T.solvated_top))
     inpcrd = app.AmberInpcrdFile(str(T.solvated_rst7))
-    struct = pmd.load_file(str(T.solvated_top), str(T.solvated_rst7),
-                           structure=True)
+    struct = pmd.load_file(str(T.solvated_top), str(T.solvated_rst7), structure=True)
     positions_nm = np.array([[a.xx, a.xy, a.xz] for a in struct.atoms]) * 0.1
 
     system = prmtop.createSystem(
-        nonbondedMethod=app.PME, nonbondedCutoff=0.9 * unit.nanometer,
-        constraints=app.HBonds, rigidWater=True)
+        nonbondedMethod=app.PME,
+        nonbondedCutoff=0.9 * unit.nanometer,
+        constraints=app.HBonds,
+        rigidWater=True,
+    )
 
     # Dummy positional restraints (paprika default — strong, keeps lab frame).
     apply_positional_restraints(str(T.solvated_pdb), system, force_group=15)
@@ -84,8 +88,7 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = '0') -> None:
     # Positional restraints on the GUEST heavy atoms only — host (αCD) and
     # solvent relax freely (see _heavy_guest_indices).
     heavy = _heavy_guest_indices(cfg, struct)
-    pos_force = _make_positional_restraint(
-        positions_nm, heavy, cfg.equil_restraint_k)
+    pos_force = _make_positional_restraint(positions_nm, heavy, cfg.equil_restraint_k)
     pos_force.setForceGroup(14)
     system.addForce(pos_force)
 
@@ -93,38 +96,52 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = '0') -> None:
     dt_ps = cfg.timestep_ps()
 
     integrator = openmm.LangevinMiddleIntegrator(
-        temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds)
-    platform = openmm.Platform.getPlatformByName('CUDA')
-    sim = app.Simulation(prmtop.topology, system, integrator, platform,
-                         {'CudaDeviceIndex': str(gpu_index),
-                          'CudaPrecision': 'mixed'})
+        temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
+    )
+    platform = openmm.Platform.getPlatformByName("CUDA")
+    sim = app.Simulation(
+        prmtop.topology,
+        system,
+        integrator,
+        platform,
+        {"CudaDeviceIndex": str(gpu_index), "CudaPrecision": "mixed"},
+    )
     sim.context.setPositions(inpcrd.positions)
     if inpcrd.boxVectors is not None:
         sim.context.setPeriodicBoxVectors(*inpcrd.boxVectors)
 
-    logger.info(f'[{tag}]   minimize ({cfg.equil_minimize_iter} iter)…')
+    logger.info(f"[{tag}]   minimize ({cfg.equil_minimize_iter} iter)…")
     sim.minimizeEnergy(maxIterations=cfg.equil_minimize_iter)
     sim.context.setVelocitiesToTemperature(temp)
 
     nvt_steps = max(100, int(cfg.equil_nvt_ps / dt_ps))
     npt_steps = max(100, int(cfg.equil_npt_ps / dt_ps))
 
-    sim.reporters.append(app.StateDataReporter(
-        sys.stdout, max(500, nvt_steps // 20),
-        step=True, potentialEnergy=True, temperature=True,
-        volume=True, density=True, speed=True))
+    sim.reporters.append(
+        app.StateDataReporter(
+            sys.stdout,
+            max(500, nvt_steps // 20),
+            step=True,
+            potentialEnergy=True,
+            temperature=True,
+            volume=True,
+            density=True,
+            speed=True,
+        )
+    )
 
-    logger.info(f'[{tag}]   NVT-restrained {cfg.equil_nvt_ps} ps ({nvt_steps} steps)')
+    logger.info(f"[{tag}]   NVT-restrained {cfg.equil_nvt_ps} ps ({nvt_steps} steps)")
     sim.step(nvt_steps)
 
     barostat = openmm.MonteCarloBarostat(1.0 * unit.atmosphere, temp, 25)
     system.addForce(barostat)
     sim.context.reinitialize(preserveState=True)
-    logger.info(f'[{tag}]   NPT-restrained {cfg.equil_npt_ps} ps ({npt_steps} steps)')
+    logger.info(f"[{tag}]   NPT-restrained {cfg.equil_npt_ps} ps ({npt_steps} steps)")
     sim.step(npt_steps)
 
-    state = sim.context.getState(getPositions=True, getVelocities=True,
-                                  enforcePeriodicBox=True)
+    state = sim.context.getState(
+        getPositions=True, getVelocities=True, enforcePeriodicBox=True
+    )
     positions = state.getPositions()
     bv = state.getPeriodicBoxVectors()
     bv_ang = np.array([[v.value_in_unit(unit.angstrom) for v in row] for row in bv])
@@ -135,11 +152,18 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = '0') -> None:
         atom.xx, atom.xy, atom.xz = p
     a, b, c = (np.linalg.norm(bv_ang[i]) for i in range(3))
     import math
-    alpha = math.degrees(math.acos(np.clip(np.dot(bv_ang[1], bv_ang[2]) / (b*c), -1, 1)))
-    beta  = math.degrees(math.acos(np.clip(np.dot(bv_ang[0], bv_ang[2]) / (a*c), -1, 1)))
-    gamma = math.degrees(math.acos(np.clip(np.dot(bv_ang[0], bv_ang[1]) / (a*b), -1, 1)))
+
+    alpha = math.degrees(
+        math.acos(np.clip(np.dot(bv_ang[1], bv_ang[2]) / (b * c), -1, 1))
+    )
+    beta = math.degrees(
+        math.acos(np.clip(np.dot(bv_ang[0], bv_ang[2]) / (a * c), -1, 1))
+    )
+    gamma = math.degrees(
+        math.acos(np.clip(np.dot(bv_ang[0], bv_ang[1]) / (a * b), -1, 1))
+    )
     out.box = [a, b, c, alpha, beta, gamma]
 
     out.save(str(T.equil_pdb), overwrite=True)
-    out.save(str(T.equil_rst7), format='rst7', overwrite=True)
-    logger.info(f'[{tag}] equil → {T.equil_pdb}')
+    out.save(str(T.equil_rst7), format="rst7", overwrite=True)
+    logger.info(f"[{tag}] equil → {T.equil_pdb}")

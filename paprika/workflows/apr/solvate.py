@@ -14,6 +14,7 @@ Two-pass tleap: pass 1 counts waters → ion count; pass 2 re-solvates with
 neutralizing + concentration ions in a single tleap invocation (so box
 metadata is preserved).
 """
+
 from __future__ import annotations
 
 import logging
@@ -27,11 +28,12 @@ import parmed as pmd
 from .config import Config
 from .paths import paths
 
+logger = logging.getLogger("solvate")
 
-logger = logging.getLogger('solvate')
 
-
-def _heavy_extent(structure: pmd.Structure, resnames: tuple[str, ...]) -> tuple[float, float, float]:
+def _heavy_extent(
+    structure: pmd.Structure, resnames: tuple[str, ...]
+) -> tuple[float, float, float]:
     """Return the (x, y, z) extent of heavy atoms whose residue is in
     `resnames`. Used for sizing — dummies excluded."""
     coords = []
@@ -50,17 +52,17 @@ def _compute_clearances(cfg: Config) -> tuple[float, float, float, dict]:
     P = paths(cfg)
     # Use the uu/up vacuum complex as the geometric reference: extents are
     # invariant under flip_guest + d0 sign, so any tag works.
-    ref_top = P.tag('uu').vac_top
-    ref_rst = P.tag('uu').vac_rst7
+    ref_top = P.tag("uu").vac_top
+    ref_rst = P.tag("uu").vac_rst7
     if not (ref_top.exists() and ref_rst.exists()):
         # Fall back to whatever tag exists.
-        for tag in ('ud', 'du', 'dd'):
+        for tag in ("ud", "du", "dd"):
             if P.tag(tag).vac_top.exists():
                 ref_top = P.tag(tag).vac_top
                 ref_rst = P.tag(tag).vac_rst7
                 break
         else:
-            raise RuntimeError('no vacuum complex found; run build first')
+            raise RuntimeError("no vacuum complex found; run build first")
 
     s = pmd.load_file(str(ref_top), str(ref_rst), structure=True)
     host_x, host_y, host_z = _heavy_extent(s, (cfg.host_resname,))
@@ -70,18 +72,19 @@ def _compute_clearances(cfg: Config) -> tuple[float, float, float, dict]:
     max_R = float(cfg.r1)
     margin = float(cfg.margin_ang)
     target_xy = max(host_x, host_y, guest_x, guest_y) + margin
-    target_z  = host_z + guest_z + max_R + margin
+    target_z = host_z + guest_z + max_R + margin
 
     pad_x = max(0.5, (target_xy - bound_x) / 2.0)
     pad_y = max(0.5, (target_xy - bound_y) / 2.0)
-    pad_z = max(0.5, (target_z  - bound_z) / 2.0)
+    pad_z = max(0.5, (target_z - bound_z) / 2.0)
 
     info = {
-        'host_extent': (host_x, host_y, host_z),
-        'guest_extent': (guest_x, guest_y, guest_z),
-        'bound_extent': (bound_x, bound_y, bound_z),
-        'target_box': (target_xy, target_xy, target_z),
-        'max_R': max_R, 'margin': margin,
+        "host_extent": (host_x, host_y, host_z),
+        "guest_extent": (guest_x, guest_y, guest_z),
+        "bound_extent": (bound_x, bound_y, bound_z),
+        "target_box": (target_xy, target_xy, target_z),
+        "max_R": max_R,
+        "margin": margin,
     }
     return pad_x, pad_y, pad_z, info
 
@@ -91,26 +94,37 @@ def _extra_leap_block(cfg: Config) -> str:
     templates below: each line indented to match the literal's 8-space body,
     terminated so the placeholder is followed directly by the next command.
     Empty config → '' (scripts are byte-identical to the pre-patch output)."""
-    lines = list(getattr(cfg, 'extra_leap_lines', None) or [])
+    lines = list(getattr(cfg, "extra_leap_lines", None) or [])
     if not lines:
-        return ''
-    return '\n        '.join(lines) + '\n        '
+        return ""
+    return "\n        ".join(lines) + "\n        "
 
 
-def _tleap_solvate_script(cfg: Config, tag: str, pad: tuple[float, float, float],
-                          n_ions: int = 0, with_save: bool = False) -> str:
+def _tleap_solvate_script(
+    cfg: Config,
+    tag: str,
+    pad: tuple[float, float, float],
+    n_ions: int = 0,
+    with_save: bool = False,
+) -> str:
     P = paths(cfg)
     T = P.tag(tag)
     cd = T.complex_dir
     pad_x, pad_y, pad_z = pad
-    save_block = ('savepdb model solvated.pdb\n'
-                  'saveamberparm model solvated.prmtop solvated.rst7\n'
-                  if with_save else
-                  'saveamberparm model pass1.prmtop pass1.rst7\n')
-    ion_block = (f'addionsrand model Na+ {n_ions}\n'
-                 f'addionsrand model Cl- {n_ions}\n') if n_ions > 0 else ''
+    save_block = (
+        "savepdb model solvated.pdb\n"
+        "saveamberparm model solvated.prmtop solvated.rst7\n"
+        if with_save
+        else "saveamberparm model pass1.prmtop pass1.rst7\n"
+    )
+    ion_block = (
+        (f"addionsrand model Na+ {n_ions}\n" f"addionsrand model Cl- {n_ions}\n")
+        if n_ions > 0
+        else ""
+    )
     extra_block = _extra_leap_block(cfg)
-    return textwrap.dedent(f"""\
+    return textwrap.dedent(
+        f"""\
         source leaprc.{cfg.gaff}
         source leaprc.lipid21
         source leaprc.water.tip3p
@@ -129,12 +143,18 @@ def _tleap_solvate_script(cfg: Config, tag: str, pad: tuple[float, float, float]
         addionsrand model Cl- 0
         {ion_block}{save_block}
         quit
-    """)
+    """
+    )
 
 
-def _tleap_solvate_script_generic(cfg: Config, complex_dir: Path, model_pdb: Path,
-                                  pad: tuple[float, float, float],
-                                  n_ions: int, save_prefix: str) -> str:
+def _tleap_solvate_script_generic(
+    cfg: Config,
+    complex_dir: Path,
+    model_pdb: Path,
+    pad: tuple[float, float, float],
+    n_ions: int,
+    save_prefix: str,
+) -> str:
     """tleap script that loads an arbitrary `model_pdb` (host+guest+dummies),
     solvates it, adds ions, and saves to `save_prefix.{pdb,prmtop,rst7}`.
 
@@ -143,10 +163,14 @@ def _tleap_solvate_script_generic(cfg: Config, complex_dir: Path, model_pdb: Pat
     the desired output directory."""
     P = paths(cfg)
     pad_x, pad_y, pad_z = pad
-    ion_block = (f'addionsrand model Na+ {n_ions}\n'
-                 f'addionsrand model Cl- {n_ions}\n') if n_ions > 0 else ''
+    ion_block = (
+        (f"addionsrand model Na+ {n_ions}\n" f"addionsrand model Cl- {n_ions}\n")
+        if n_ions > 0
+        else ""
+    )
     extra_block = _extra_leap_block(cfg)
-    return textwrap.dedent(f"""\
+    return textwrap.dedent(
+        f"""\
         source leaprc.{cfg.gaff}
         source leaprc.lipid21
         source leaprc.water.tip3p
@@ -166,18 +190,24 @@ def _tleap_solvate_script_generic(cfg: Config, complex_dir: Path, model_pdb: Pat
         {ion_block}savepdb model {save_prefix}.pdb
         saveamberparm model {save_prefix}.prmtop {save_prefix}.rst7
         quit
-    """)
+    """
+    )
 
 
 def target_box(cfg: Config) -> tuple[float, float, float]:
     """The (x, y, z) box dimensions used for ALL windows — sized once for the
     bound solute + full pull span (max_R) + margin, exactly as the shared
     stage_solvate box. Reused per-window so every window has an IDENTICAL box."""
-    return _compute_clearances(cfg)[3]['target_box']
+    return _compute_clearances(cfg)[3]["target_box"]
 
 
-def solvate_model(cfg: Config, complex_dir: Path, model_pdb: Path, out_dir: Path,
-                  box: tuple[float, float, float] | None = None) -> Path:
+def solvate_model(
+    cfg: Config,
+    complex_dir: Path,
+    model_pdb: Path,
+    out_dir: Path,
+    box: tuple[float, float, float] | None = None,
+) -> Path:
     """Solvate a single (already-positioned) host+guest+dummy `model_pdb` into
     a box of fixed dimensions `box` under `out_dir`. Two-pass tleap (count
     waters → ion count), then HMR. Produces out_dir/solvated.{prmtop,rst7,pdb}.
@@ -194,9 +224,9 @@ def solvate_model(cfg: Config, complex_dir: Path, model_pdb: Path, out_dir: Path
     (translated) solute. Mirrors the validated paprika_apr protocol, which
     reuses one box for all windows."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    sol_top = out_dir / 'solvated.prmtop'
-    sol_rst = out_dir / 'solvated.rst7'
-    sol_pdb = out_dir / 'solvated.pdb'
+    sol_top = out_dir / "solvated.prmtop"
+    sol_rst = out_dir / "solvated.rst7"
+    sol_pdb = out_dir / "solvated.pdb"
     if sol_top.exists() and sol_rst.exists():
         return sol_top
 
@@ -205,32 +235,50 @@ def solvate_model(cfg: Config, complex_dir: Path, model_pdb: Path, out_dir: Path
     # Per-window clearance so box_dim == solute_extent + 2*clearance == box.
     s = pmd.load_file(str(model_pdb), structure=True)
     ex, ey, ez = _heavy_extent(s, (cfg.host_resname, cfg.guest_resname))
-    pad = (max(0.5, (box[0] - ex) / 2.0),
-           max(0.5, (box[1] - ey) / 2.0),
-           max(0.5, (box[2] - ez) / 2.0))
+    pad = (
+        max(0.5, (box[0] - ex) / 2.0),
+        max(0.5, (box[1] - ey) / 2.0),
+        max(0.5, (box[2] - ez) / 2.0),
+    )
 
     # Pass 1 — count waters.
-    inp1 = out_dir / 'win_solvate1.tleap.in'
-    inp1.write_text(_tleap_solvate_script_generic(
-        cfg, complex_dir, model_pdb, pad, n_ions=0, save_prefix='pass1'))
-    subprocess.run(['tleap', '-f', inp1.name], cwd=str(out_dir),
-                   capture_output=True, text=True, encoding='utf-8')
-    pre_top = out_dir / 'pass1.prmtop'
+    inp1 = out_dir / "win_solvate1.tleap.in"
+    inp1.write_text(
+        _tleap_solvate_script_generic(
+            cfg, complex_dir, model_pdb, pad, n_ions=0, save_prefix="pass1"
+        )
+    )
+    subprocess.run(
+        ["tleap", "-f", inp1.name],
+        cwd=str(out_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    pre_top = out_dir / "pass1.prmtop"
     if not pre_top.exists():
-        raise RuntimeError(f'tleap pass 1 failed in {out_dir}')
+        raise RuntimeError(f"tleap pass 1 failed in {out_dir}")
     pre = pmd.load_file(str(pre_top))
-    n_waters = sum(1 for r in pre.residues if r.name in ('WAT', 'HOH', 'TIP3'))
+    n_waters = sum(1 for r in pre.residues if r.name in ("WAT", "HOH", "TIP3"))
     n_ions = max(1, int(cfg.ion_conc_m / 55.5 * n_waters))
 
     # Pass 2 — solvate + ions + save.
-    inp2 = out_dir / 'win_solvate2.tleap.in'
-    inp2.write_text(_tleap_solvate_script_generic(
-        cfg, complex_dir, model_pdb, pad, n_ions=n_ions, save_prefix='solvated'))
-    subprocess.run(['tleap', '-f', inp2.name], cwd=str(out_dir),
-                   capture_output=True, text=True, encoding='utf-8')
+    inp2 = out_dir / "win_solvate2.tleap.in"
+    inp2.write_text(
+        _tleap_solvate_script_generic(
+            cfg, complex_dir, model_pdb, pad, n_ions=n_ions, save_prefix="solvated"
+        )
+    )
+    subprocess.run(
+        ["tleap", "-f", inp2.name],
+        cwd=str(out_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     if not sol_top.exists():
-        raise RuntimeError(f'tleap pass 2 failed in {out_dir}')
-    for f in (out_dir / 'pass1.prmtop', out_dir / 'pass1.rst7'):
+        raise RuntimeError(f"tleap pass 2 failed in {out_dir}")
+    for f in (out_dir / "pass1.prmtop", out_dir / "pass1.rst7"):
         f.unlink(missing_ok=True)
 
     # Regenerate solvated.pdb from rst7 so dummy positions are box-consistent
@@ -240,6 +288,7 @@ def solvate_model(cfg: Config, complex_dir: Path, model_pdb: Path, out_dir: Path
 
     if cfg.use_hmr:
         from parmed.tools import HMassRepartition
+
         p = pmd.load_file(str(sol_top))
         HMassRepartition(p, 3.024).execute()
         p.save(str(sol_top), overwrite=True)
@@ -250,47 +299,63 @@ def stage_solvate(cfg: Config, tag: str) -> None:
     P = paths(cfg)
     T = P.tag(tag)
     if T.solvated_top.exists():
-        logger.info(f'[{tag}] solvated.prmtop exists, skipping')
+        logger.info(f"[{tag}] solvated.prmtop exists, skipping")
         return
     if not T.vac_top.exists():
-        raise RuntimeError(f'[{tag}] vacuum complex missing; run build first')
+        raise RuntimeError(f"[{tag}] vacuum complex missing; run build first")
 
     pad_x, pad_y, pad_z, info = _compute_clearances(cfg)
     pad = (pad_x, pad_y, pad_z)
-    logger.info(f'[{tag}] solvate: host={info["host_extent"]}, '
-                f'guest={info["guest_extent"]}, max_R={info["max_R"]}, '
-                f'margin={info["margin"]}')
-    logger.info(f'[{tag}] target box ≈ {info["target_box"]}; '
-                f'clearance = ({pad[0]:.2f}, {pad[1]:.2f}, {pad[2]:.2f}) Å')
+    logger.info(
+        f'[{tag}] solvate: host={info["host_extent"]}, '
+        f'guest={info["guest_extent"]}, max_R={info["max_R"]}, '
+        f'margin={info["margin"]}'
+    )
+    logger.info(
+        f'[{tag}] target box ≈ {info["target_box"]}; '
+        f"clearance = ({pad[0]:.2f}, {pad[1]:.2f}, {pad[2]:.2f}) Å"
+    )
 
     cd = T.complex_dir
 
     # Pass 1 — count waters to compute n_ions.
-    inp1 = cd / 'solvate1.tleap.in'
+    inp1 = cd / "solvate1.tleap.in"
     inp1.write_text(_tleap_solvate_script(cfg, tag, pad, n_ions=0, with_save=False))
-    res = subprocess.run(['tleap', '-f', inp1.name],
-                         cwd=str(cd), capture_output=True, text=True, encoding='utf-8')
-    pre_top = cd / 'pass1.prmtop'
+    res = subprocess.run(
+        ["tleap", "-f", inp1.name],
+        cwd=str(cd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    pre_top = cd / "pass1.prmtop"
     if not pre_top.exists():
         print(res.stdout[-3000:])
-        raise RuntimeError(f'[{tag}] tleap pass 1 failed')
+        raise RuntimeError(f"[{tag}] tleap pass 1 failed")
 
     pre = pmd.load_file(str(pre_top))
-    n_waters = sum(1 for r in pre.residues if r.name in ('WAT', 'HOH', 'TIP3'))
+    n_waters = sum(1 for r in pre.residues if r.name in ("WAT", "HOH", "TIP3"))
     n_ions = max(1, int(cfg.ion_conc_m / 55.5 * n_waters))
-    logger.info(f'[{tag}] pass1 waters={n_waters}; adding {n_ions} Na+/Cl- '
-                f'(target {cfg.ion_conc_m} M)')
+    logger.info(
+        f"[{tag}] pass1 waters={n_waters}; adding {n_ions} Na+/Cl- "
+        f"(target {cfg.ion_conc_m} M)"
+    )
 
     # Pass 2 — single tleap shot: solvate + ions + save (preserves CRYST1).
-    inp2 = cd / 'solvate2.tleap.in'
+    inp2 = cd / "solvate2.tleap.in"
     inp2.write_text(_tleap_solvate_script(cfg, tag, pad, n_ions=n_ions, with_save=True))
-    res = subprocess.run(['tleap', '-f', inp2.name],
-                         cwd=str(cd), capture_output=True, text=True, encoding='utf-8')
+    res = subprocess.run(
+        ["tleap", "-f", inp2.name],
+        cwd=str(cd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
     if not T.solvated_top.exists():
         print(res.stdout[-3000:])
-        raise RuntimeError(f'[{tag}] tleap pass 2 failed')
+        raise RuntimeError(f"[{tag}] tleap pass 2 failed")
 
-    for f in (cd / 'pass1.prmtop', cd / 'pass1.rst7'):
+    for f in (cd / "pass1.prmtop", cd / "pass1.rst7"):
         f.unlink(missing_ok=True)
 
     # tleap's savepdb writes the *pre-translation* coordinates while
@@ -300,22 +365,25 @@ def stage_solvate(cfg: Config, tag: str) -> None:
     # from the rst7 to keep dummy positions consistent.
     p = pmd.load_file(str(T.solvated_top), str(T.solvated_rst7))
     p.save(str(T.solvated_pdb), overwrite=True)
-    logger.info(f'[{tag}] regenerated solvated.pdb from rst7 (consistent coords)')
+    logger.info(f"[{tag}] regenerated solvated.pdb from rst7 (consistent coords)")
 
     # HMR (hydrogen mass repartitioning) — enables a 4 fs production
     # timestep. Skipped when `use_hmr=False`, in which case the timestep
     # falls back to 2 fs (see Config.timestep_ps).
     if cfg.use_hmr:
         from parmed.tools import HMassRepartition
+
         p = pmd.load_file(str(T.solvated_top))
         m_before = sum(a.mass for a in p.atoms)
         HMassRepartition(p, 3.024).execute()
         m_after = sum(a.mass for a in p.atoms)
         if abs(m_after - m_before) > 1e-3:
-            raise RuntimeError(f'[{tag}] HMR did not conserve mass: '
-                               f'Δ={m_after - m_before:+.6f}')
+            raise RuntimeError(
+                f"[{tag}] HMR did not conserve mass: " f"Δ={m_after - m_before:+.6f}"
+            )
         p.save(str(T.solvated_top), overwrite=True)
-        logger.info(f'[{tag}] solvated + HMR → {T.solvated_top}')
+        logger.info(f"[{tag}] solvated + HMR → {T.solvated_top}")
     else:
-        logger.info(f'[{tag}] solvated (use_hmr=false, 2 fs timestep) → '
-                    f'{T.solvated_top}')
+        logger.info(
+            f"[{tag}] solvated (use_hmr=false, 2 fs timestep) → " f"{T.solvated_top}"
+        )

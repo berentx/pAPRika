@@ -5,6 +5,7 @@ Guest anchor atom auto-detection for APR setup.
 mol2 file.  The result is written into config.yml by the project-layer
 `populate()` and can be overridden there.
 """
+
 from __future__ import annotations
 
 import re
@@ -37,32 +38,33 @@ def detect_guest_anchors(guest_mol2: Path) -> tuple[str, str]:
     out, in_atom = [], False
     coords_raw: list[tuple[float, float, float]] = []
     for line in text.splitlines(keepends=True):
-        if in_atom and line.startswith('@'):
+        if in_atom and line.startswith("@"):
             in_atom = False
         if in_atom:
             parts = line.rstrip().split()
             if len(parts) >= 6:
                 aid, name, x, y, z = parts[:5]
                 tail = parts[6:]
-                element = re.sub(r'\d+', '', name) or 'X'
+                element = re.sub(r"\d+", "", name) or "X"
                 coords_raw.append((float(x), float(y), float(z)))
-                line = (f'{int(aid):>7} {name:<8} '
-                        f'{float(x):>10.4f} {float(y):>10.4f} {float(z):>10.4f} '
-                        f'{element:<10}'
-                        + (' ' + ' '.join(tail) if tail else '') + '\n')
+                line = (
+                    f"{int(aid):>7} {name:<8} "
+                    f"{float(x):>10.4f} {float(y):>10.4f} {float(z):>10.4f} "
+                    f"{element:<10}" + (" " + " ".join(tail) if tail else "") + "\n"
+                )
         out.append(line)
-        if line.startswith('@<TRIPOS>ATOM'):
+        if line.startswith("@<TRIPOS>ATOM"):
             in_atom = True
 
-    mol = Chem.MolFromMol2Block(''.join(out), removeHs=False, sanitize=False)
+    mol = Chem.MolFromMol2Block("".join(out), removeHs=False, sanitize=False)
     if mol is None:
-        raise RuntimeError(f'rdkit failed to parse {guest_mol2}')
+        raise RuntimeError(f"rdkit failed to parse {guest_mol2}")
 
     names: list[str] = []
     in_atom = False
     for line in text.splitlines():
-        if line.startswith('@'):
-            in_atom = line.startswith('@<TRIPOS>ATOM')
+        if line.startswith("@"):
+            in_atom = line.startswith("@<TRIPOS>ATOM")
             continue
         if in_atom:
             parts = line.split()
@@ -71,10 +73,11 @@ def detect_guest_anchors(guest_mol2: Path) -> tuple[str, str]:
 
     coords = np.array(coords_raw)
 
-    heavy_idxs = [i for i in range(mol.GetNumAtoms())
-                  if mol.GetAtomWithIdx(i).GetAtomicNum() > 1]
+    heavy_idxs = [
+        i for i in range(mol.GetNumAtoms()) if mol.GetAtomWithIdx(i).GetAtomicNum() > 1
+    ]
     if len(heavy_idxs) < 2:
-        raise RuntimeError(f'fewer than 2 heavy atoms in {guest_mol2}')
+        raise RuntimeError(f"fewer than 2 heavy atoms in {guest_mol2}")
 
     # Principal axis of heavy atoms (largest SVD component)
     heavy_pos = coords[heavy_idxs]
@@ -90,12 +93,12 @@ def detect_guest_anchors(guest_mol2: Path) -> tuple[str, str]:
     def atom_score(idx: int) -> float:
         atom = mol.GetAtomWithIdx(idx)
         heavy_deg = sum(1 for nb in atom.GetNeighbors() if nb.GetAtomicNum() > 1)
-        s = float(max(0, heavy_deg - 1))       # non-terminal bonus
+        s = float(max(0, heavy_deg - 1))  # non-terminal bonus
         if atom.IsInRing():
-            s += 3.0                            # ring bonus
+            s += 3.0  # ring bonus
         pos = coords[idx] - centroid
         r = float(np.linalg.norm(pos - np.dot(pos, axis) * axis))
-        s += (1.0 - r / max_radial) * 2.0      # axis-proximity bonus
+        s += (1.0 - r / max_radial) * 2.0  # axis-proximity bonus
         return s
 
     scores = {i: atom_score(i) for i in heavy_idxs}
@@ -119,10 +122,10 @@ def detect_guest_anchors(guest_mol2: Path) -> tuple[str, str]:
             pair_dist[(src, dst)] = d
 
     # Best pair: maximise atom_score_i + atom_score_j + 1.5 * graph_distance
-    best_score = -float('inf')
+    best_score = -float("inf")
     best_pair = (heavy_idxs[0], heavy_idxs[1])
     for i, ia in enumerate(heavy_idxs):
-        for ib in heavy_idxs[i + 1:]:
+        for ib in heavy_idxs[i + 1 :]:
             ps = scores[ia] + scores[ib] + 1.5 * pair_dist.get((ia, ib), 0)
             if ps > best_score:
                 best_score = ps
