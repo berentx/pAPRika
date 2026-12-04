@@ -26,17 +26,29 @@ from paprika.workflows.apr import rest2
 KT = 0.0083144626 * 300.0  # kJ/mol
 
 
-def build(host_q: float = 1.0):
+def build(host_q: float = 1.0, pme: bool = False):
+    """pme: 3 nm periodic box, PME (0.9 nm cutoff), plus a held counter-charge
+    so the box is neutral at s = 1 and NON-neutral at s < 1 (the guest's -1
+    becomes -sqrt(s)); otherwise vacuum, no cutoff."""
     system = openmm.System()
-    masses = [12.0] * 4 + [100.0]
+    masses = [12.0] * 4 + [100.0] + ([100.0] if pme else [])
     for m in masses:
         system.addParticle(m)
     nb = openmm.NonbondedForce()
-    nb.setNonbondedMethod(openmm.NonbondedForce.NoCutoff)
+    if pme:
+        nb.setNonbondedMethod(openmm.NonbondedForce.PME)
+        nb.setCutoffDistance(0.9)
+        system.setDefaultPeriodicBoxVectors(
+            openmm.Vec3(3, 0, 0), openmm.Vec3(0, 3, 0), openmm.Vec3(0, 0, 3)
+        )
+    else:
+        nb.setNonbondedMethod(openmm.NonbondedForce.NoCutoff)
     q = [-0.45, 0.15, -0.25, -0.45]
     for qi in q:
         nb.addParticle(qi, 0.34, 0.45)
     nb.addParticle(host_q, 0.30, 0.6)  # host site
+    if pme:
+        nb.addParticle(1.0 - host_q, 0.30, 0.6)  # counter-charge, held
     for i, j in ((0, 1), (1, 2), (2, 3), (0, 2), (1, 3)):
         nb.addException(i, j, 0.0, 0.1, 0.0)
     nb.addException(0, 3, q[0] * q[3] / 1.2, 0.34, 0.45 / 2.0)
@@ -55,6 +67,10 @@ def build(host_q: float = 1.0):
     system.addForce(t)
     hold = openmm.CustomExternalForce("5000*(x^2+y^2+z^2)")
     hold.addParticle(4, [])
+    if pme:
+        far = openmm.CustomExternalForce("5000*(x^2+(y-1.5)^2+(z-1.5)^2)")
+        far.addParticle(5, [])
+        system.addForce(far)
     system.addForce(hold)
     pull = openmm.CustomBondForce("0.5*kpull*(r-r0)^2")
     pull.addGlobalParameter("kpull", 1000.0)  # kJ/mol/nm^2
@@ -65,6 +81,8 @@ def build(host_q: float = 1.0):
     pos = np.array(
         [[0.4, 0, 0], [0.55, 0, 0], [0.6, 0.14, 0], [0.75, 0.15, 0.06], [0, 0, 0]]
     )
+    if pme:
+        pos = np.vstack([pos, [0.0, 1.5, 1.5]])
     return system, pos * unit.nanometer
 
 
@@ -77,8 +95,8 @@ def scales(n, ramp, t_max, t0=300.0):
 
 
 def run_window(args):
-    r0, s, use_rest2, n_equil, n_samples, stride, seed, host_q = args
-    system, pos = build(host_q)
+    r0, s, use_rest2, n_equil, n_samples, stride, seed, host_q, pme = args
+    system, pos = build(host_q, pme)
     if use_rest2:
         rest2.apply_rest2(system, [0, 1, 2, 3])
     integ = openmm.LangevinMiddleIntegrator(300, 5.0, 0.001)
@@ -120,6 +138,7 @@ def compute(
     seed=11,
     processes=1,
     host_q=1.0,
+    pme=False,
 ):
     """Return dict with dG_off, dG_on, dG_on_noW, W_rest2 and their SEMs (kJ/mol)."""
     r0s = np.linspace(r_first, r_last, n_windows)
@@ -129,7 +148,7 @@ def compute(
         for k, r0 in enumerate(r0s):
             s = s_on[k] if mode else 1.0
             jobs.append(
-                (float(r0), s, mode, n_equil, n_samples, stride, seed + k, host_q)
+                (float(r0), s, mode, n_equil, n_samples, stride, seed + k, host_q, pme)
             )
     if processes > 1:
         import multiprocessing as mp

@@ -577,6 +577,12 @@ def _production_pass(
             sim.context.getState().getPeriodicBoxVectors(),
             fresh=False,
         )
+    if meta is not None:
+        # setState must not have moved the scale (States carry no parameters
+        # here, but a hand-made one could): production samples the window's s.
+        rest2.set_scale(sim.context, float(meta["s"]))
+        if abs(rest2.get_scale(sim.context) - float(meta["s"])) > 1e-12:
+            raise RuntimeError(f"[{window_dir.name}] REST2 scale not applied")
     # Report schedule is relative to this pass.
     sim.currentStep = 0
     sim.reporters.append(app.DCDReporter(str(dcd), report_steps, append=frames > 0))

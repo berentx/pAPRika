@@ -345,3 +345,21 @@ def test_rest2_scale_applied_from_metadata(rwindow, rcfg):
 
     sim = run._window_simulation(rcfg, rwindow, "minimized.pdb", 0.002, None)
     assert rest2.get_scale(sim.context) == pytest.approx(0.6)
+
+
+def test_rest2_scale_survives_resume(rwindow, rcfg, fast_frames, monkeypatch):
+    """The Context production steps with is at the window's s after setState
+    from equilibration.rst and from a checkpoint."""
+    from paprika.workflows.apr import rest2
+
+    seen = []
+    orig = rest2.Rest2Reporter.report
+
+    def spy(self, simulation, state):
+        seen.append(rest2.get_scale(simulation.context))
+        return orig(self, simulation, state)
+
+    monkeypatch.setattr(rest2.Rest2Reporter, "report", spy)
+    run._run_production(rcfg, rwindow, 0.002, None)
+    run._run_production(rcfg, rwindow, 0.004, None)
+    assert len(seen) == 4 and all(x == pytest.approx(0.6) for x in seen)

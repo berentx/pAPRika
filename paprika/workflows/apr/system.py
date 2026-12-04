@@ -190,6 +190,14 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
             f"k={cfg.wall_k:.1f} kcal/mol/Å² (attach windows only, λ-independent)"
         )
 
+    if cfg.rest2:
+        n_pull = len([w for w in window_list if w.startswith("p")])
+        if len(cfg.rest2_scales()) != n_pull:
+            raise RuntimeError(
+                f"[{tag}] rest2 schedule has {len(cfg.rest2_scales())} windows "
+                f"but the restraints define {n_pull} pull windows"
+            )
+
     n_built = 0
     for w in window_list:
         if w.startswith("r") and not cfg.has_host_conformational():
