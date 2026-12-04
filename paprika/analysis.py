@@ -963,9 +963,12 @@ class fe_calc(object):
         )
 
         # Store the max force constant value for each restraint.
+        # NB: np.max(<Quantity-list>) breaks on numpy ≥ 1.25 / openff-units —
+        # extract magnitudes first, take the python max.
         max_force_constants = (
             np.array(
-                [np.max(force_constants[r]).magnitude for r in range(len(active_rest))]
+                [max(fc.magnitude for fc in force_constants[r])
+                 for r in range(len(active_rest))]
             )
             * force_units
         )
@@ -1370,7 +1373,7 @@ class fe_calc(object):
                     phases = ["attach", "release"]
 
                 for phase in phases:
-                    if restraint.phase[phase]["force_constants"] is not None:
+                    if restraint.phase[phase]["force_constants"] is not None and len(restraint.phase[phase]["force_constants"]) > 0:
                         force_index = -1
                         if phase == "release":
                             force_index = 0
