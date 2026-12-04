@@ -206,3 +206,142 @@ def test_nan_retry_rolls_back_only_current_pass(window, cfg, monkeypatch):
     n4 = len(first4)
     assert np.array_equal(after[hdr:n4], first4[hdr:n4])
     assert np.array_equal(after[:8], first4[:8])
+
+
+# ── REST2 windows: dU/ds records stay in step with the DCD ───────────────────
+
+
+def _make_rest2_window(d: Path, s: float = 0.6) -> None:
+    from paprika.workflows.apr import rest2
+    from paprika.workflows.apr.tests import rest2_toy
+
+    system, top, pos = rest2_toy.toy_system(n_env=10, dispersion=False)
+    system.getForce(0).setNonbondedMethod(openmm.NonbondedForce.NoCutoff)
+    counts = rest2.apply_rest2(system, rest2_toy.GUEST)
+    well = openmm.CustomExternalForce("50*((x-x0)^2+(y-y0)^2+(z-z0)^2)")
+    for p in ("x0", "y0", "z0"):
+        well.addPerParticleParameter(p)
+    for i in range(4, system.getNumParticles()):
+        well.addParticle(i, list(pos[i].value_in_unit(unit.nanometer)))
+    system.addForce(well)
+    (d / "system.xml").write_text(openmm.XmlSerializer.serialize(system))
+    rest2.write_meta(d, s, 300.0, counts)
+    with open(d / "minimized.pdb", "w") as f:
+        app.PDBFile.writeFile(top, pos, f)
+    ctx = openmm.Context(
+        system,
+        openmm.VerletIntegrator(0.001),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    ctx.setPositions(pos)
+    openmm.LocalEnergyMinimizer.minimize(ctx, 10.0, 200)
+    ctx.setVelocitiesToTemperature(300, 1)
+    st = ctx.getState(getPositions=True, getVelocities=True)
+    (d / "equilibration.rst").write_text(openmm.XmlSerializer.serialize(st))
+
+
+@pytest.fixture
+def rwindow(tmp_path):
+    d = tmp_path / "p003"
+    d.mkdir()
+    _make_rest2_window(d)
+    return d
+
+
+@pytest.fixture
+def rcfg():
+    # 1 fs is not a workflow timestep; use 2 fs (no HMR) with 500-step frames
+    # by shrinking the frame spacing for speed.
+    return Config(
+        h1="A",
+        h2="B",
+        h3="C",
+        platform="Reference",
+        use_hmr=False,
+        checkpoint_ps=2.0,
+        rest2=True,
+    )
+
+
+@pytest.fixture
+def fast_frames(monkeypatch):
+    monkeypatch.setattr(run, "FRAME_PS", 1.0)  # 500 steps per frame at 2 fs
+
+
+def _n(d):
+    from paprika.workflows.apr import rest2
+
+    return rest2.duds_count(d)
+
+
+def test_rest2_records_follow_dcd(rwindow, rcfg, fast_frames):
+    from paprika.workflows.apr import rest2
+
+    run._run_production(rcfg, rwindow, 0.003, None)
+    assert dcd_frame_count(rwindow / "production.dcd") == 3 == _n(rwindow)
+    run._run_production(rcfg, rwindow, 0.005, None)
+    assert dcd_frame_count(rwindow / "production.dcd") == 5 == _n(rwindow)
+    x = rest2.load_duds(rwindow)
+    assert np.all(np.isfinite(x)) and np.any(x != 0)
+
+
+def test_rest2_interrupted_extension_truncates(rwindow, rcfg, fast_frames):
+    run._run_production(rcfg, rwindow, 0.004, None)
+    chk4 = (rwindow / run.CHECKPOINT).read_text()
+    run._run_production(rcfg, rwindow, 0.006, None)
+    assert _n(rwindow) == 6
+    (rwindow / run.CHECKPOINT).write_text(chk4)
+    # plus a partial record from a crash mid-write
+    with open(rwindow / "rest2_duds.dat", "a") as f:
+        f.write("-1.23")
+    run._run_production(rcfg, rwindow, 0.007, None)
+    assert dcd_frame_count(rwindow / "production.dcd") == 7 == _n(rwindow)
+
+
+def test_rest2_missing_records_refuse_resume(rwindow, rcfg, fast_frames):
+    from paprika.workflows.apr import rest2
+
+    run._run_production(rcfg, rwindow, 0.004, None)
+    rest2.truncate_duds(rwindow, 2)
+    with pytest.raises(RuntimeError, match="dU/ds data lost"):
+        run.completed_frames(rwindow)
+
+
+def test_rest2_orphan_records_restart(rwindow, rcfg, fast_frames):
+    run._run_production(rcfg, rwindow, 0.002, None)
+    (rwindow / run.CHECKPOINT).unlink()
+    (rwindow / "production.rst").unlink()
+    run._run_production(rcfg, rwindow, 0.003, None)
+    assert dcd_frame_count(rwindow / "production.dcd") == 3 == _n(rwindow)
+
+
+def test_rest2_nan_retry_rolls_back_records(rwindow, rcfg, fast_frames, monkeypatch):
+    run._run_production(rcfg, rwindow, 0.003, None)
+    first3 = (rwindow / "rest2_duds.dat").read_text()
+    orig = run._production_pass
+    calls = []
+
+    def flaky(cfg_, wd, ns, gpu, ts):
+        calls.append(ts)
+        if len(calls) == 1:
+            orig(cfg_, wd, 0.005, gpu, ts)
+            raise openmm.OpenMMException("Particle coordinate is NaN")
+        return orig(cfg_, wd, ns, gpu, ts)
+
+    monkeypatch.setattr(run, "_production_pass", flaky)
+    run._run_production(rcfg, rwindow, 0.006, None)
+    assert calls == [0.002, 0.001]
+    assert dcd_frame_count(rwindow / "production.dcd") == 6 == _n(rwindow)
+    assert (rwindow / "rest2_duds.dat").read_text().startswith(first3)
+
+
+def test_rest2_config_mismatch_raises(rwindow, cfg, fast_frames):
+    with pytest.raises(RuntimeError, match="rest2"):
+        run._run_production(cfg, rwindow, 0.002, None)
+
+
+def test_rest2_scale_applied_from_metadata(rwindow, rcfg):
+    from paprika.workflows.apr import rest2
+
+    sim = run._window_simulation(rcfg, rwindow, "minimized.pdb", 0.002, None)
+    assert rest2.get_scale(sim.context) == pytest.approx(0.6)

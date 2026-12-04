@@ -15,6 +15,7 @@ from typing import List, Optional
 import numpy as np
 import yaml
 
+from ..common.engine import ENGINES, cupotential_import_error
 from ..common.openmm_run import PLATFORMS
 
 try:
@@ -136,6 +137,24 @@ class Config:
     # OpenMM platform for equilibration and production. CPU / Reference are
     # for tests and tiny smoke runs.
     platform: str = "CUDA"
+    # MD engine for equilibration and production: "openmm" (stock) or
+    # "cupotential" (NVIDIA nv_openmm_plugin: replaces NonbondedForce,
+    # integrator and barostat at Simulation creation; system.xml stays stock).
+    # cupotential needs explicit solvent, platform CUDA, the plugin installed
+    # and every box side >= 3 x the 9 Å cutoff (checked at build and run).
+    engine: str = "openmm"
+
+    # REST2 ramp along the pull: guest-only solute tempering, one simulation
+    # per window (no replica exchange). Pull windows run at an effective guest
+    # temperature that ramps geometrically from temperature_K (p000) up to
+    # rest2_max_temp_K over rest2_ramp_windows windows, stays there, and ramps
+    # back down so the last pull window is at temperature_K again. Attach and
+    # release windows are unscaled. The free-energy cost of changing the
+    # scaling is integrated from dU/ds recorded during production (analysis
+    # reports it as fe_rest2). Explicit solvent only.
+    rest2: bool = False
+    rest2_max_temp_K: float = 600.0
+    rest2_ramp_windows: int = 3
 
     # Random seed for analysis bootstrapping and orientation-averaging MC,
     # so repeated analysis is reproducible.
@@ -277,6 +296,8 @@ class Config:
             errors.append("host_conformational: true needs host_fc > 0")
         errors += self._pull_schedule_errors()
         errors += self._share_phases_errors()
+        errors += self._engine_errors()
+        errors += self._rest2_errors()
         if errors:
             raise ConfigError("invalid config:\n  - " + "\n  - ".join(errors))
 
@@ -323,6 +344,77 @@ class Config:
                     if t not in TAGS:
                         errs.append(f"share_phases.{phase}: unknown tag {t!r}")
         return errs
+
+    def _engine_errors(self) -> list[str]:
+        if self.engine not in ENGINES:
+            return [f"engine {self.engine!r} not in {list(ENGINES)}"]
+        if self.engine != "cupotential":
+            return []
+        errs = []
+        if self.implicit:
+            errs.append(
+                "engine: cupotential supports explicit solvent (PME) only; "
+                "use engine: openmm with implicit: true"
+            )
+        if self.platform != "CUDA":
+            errs.append(
+                f"engine: cupotential needs platform: CUDA (got {self.platform!r})"
+            )
+        if not errs:
+            reason = cupotential_import_error()
+            if reason is not None:
+                errs.append(
+                    f"engine: cupotential but nv_openmm_plugin is not usable "
+                    f"in this environment ({reason})"
+                )
+        return errs
+
+    def _rest2_errors(self) -> list[str]:
+        if not isinstance(self.rest2, bool):
+            return ["rest2 must be true or false"]
+        if not self.rest2:
+            return []
+        errs = []
+        if self.implicit:
+            errs.append(
+                "rest2: true is not supported with implicit: true (GB "
+                "charges/radii are not scaled); use explicit solvent"
+            )
+        n = self.rest2_ramp_windows
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+            errs.append("rest2_ramp_windows must be an integer >= 1")
+            return errs
+        t_max = self.rest2_max_temp_K
+        if not isinstance(t_max, (int, float)) or not t_max > self.temperature_K:
+            errs.append(
+                f"rest2_max_temp_K ({t_max}) must be > temperature_K "
+                f"({self.temperature_K})"
+            )
+        n_pull = len(self.pull_distances())
+        need = 2 * n + 3
+        if n_pull < need:
+            errs.append(
+                f"rest2 with rest2_ramp_windows={n} needs >= {need} pull "
+                f"windows (p000 at T0, {n} up, >= 1 plateau window between "
+                f"the two T_max windows, {n} down to T0 at the last); the pull "
+                f"schedule has {n_pull}"
+            )
+        return errs
+
+    def rest2_scales(self) -> list[float] | None:
+        """REST2 scaling factor s = T0 / T_eff for every pull window (in
+        pull order), or None when rest2 is off. p000 and the last window are
+        at s = 1; T_eff is geometric in the ramps."""
+        if not self.rest2:
+            return None
+        n_pull = len(self.pull_distances())
+        n = int(self.rest2_ramp_windows)
+        t0, t_max = float(self.temperature_K), float(self.rest2_max_temp_K)
+        temps = []
+        for i in range(n_pull):
+            k = min(i, n, n_pull - 1 - i)
+            temps.append(t0 * (t_max / t0) ** (k / n))
+        return [t0 / t for t in temps]
 
     def pull_distances(self) -> np.ndarray:
         """Pull-window D1↔G1 targets (Å): pull_schedule zones if set, else

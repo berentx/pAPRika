@@ -25,6 +25,8 @@ from paprika.restraints.openmm import apply_dat_restraint, apply_positional_rest
 from paprika.restraints.restraints import create_window_list
 from paprika.restraints.utils import parse_window
 
+from ..common.engine import check_cupotential_box
+from . import rest2
 from .config import Config
 from .paths import paths
 from .restraints import setup_guest_wall_restraints
@@ -92,17 +94,22 @@ def build_window_system(
     """
     prmtop = app.AmberPrmtopFile(str(prmtop_path))
     system = create_system(cfg, prmtop)
+    window_number, phase = parse_window(window)
     if not cfg.implicit:
         inpcrd = app.AmberInpcrdFile(str(pdb_path.with_suffix(".rst7")))
         if inpcrd.boxVectors is None:
             raise RuntimeError(f"{pdb_path.with_suffix('.rst7')} has no box")
+        if cfg.engine == "cupotential":
+            # Attach windows reuse the NPT-equilibrated box; pull / release
+            # windows are freshly solvated and still compress.
+            check_cupotential_box(
+                inpcrd.boxVectors, 0.9, fresh=phase != "attach", where=window
+            )
         system.setDefaultPeriodicBoxVectors(*inpcrd.boxVectors)
         _sync_pdb_box(pdb_path, inpcrd.boxVectors)
 
     # Dummy positional restraints
     apply_positional_restraints(str(pdb_path), system, force_group=15)
-
-    window_number, phase = parse_window(window)
 
     for r in static_restraints:
         apply_dat_restraint(system, r, phase, window_number, force_group=10)
@@ -116,6 +123,14 @@ def build_window_system(
     if phase == "attach":
         for r in wall_restraints:
             apply_dat_restraint(system, r, "attach", window_number, force_group=13)
+
+    # REST2 ramp: pull windows get the guest scaling terms (at their s = 1
+    # defaults) and a rest2.json recording the window's s; see rest2.py.
+    if phase == "pull" and cfg.rest2:
+        s = cfg.rest2_scales()[window_number]
+        guest = rest2.guest_atoms(prmtop.topology, cfg.guest_resname)
+        counts = rest2.apply_rest2(system, guest)
+        rest2.write_meta(out_xml.parent, s, cfg.temperature_K, counts)
 
     out_xml.write_text(openmm.XmlSerializer.serialize(system))
 

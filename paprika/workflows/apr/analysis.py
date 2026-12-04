@@ -32,6 +32,8 @@ import numpy as np
 from paprika import analysis as apr_analysis
 from paprika.io import load_restraints
 
+from ..common.openmm_run import dcd_frame_count
+from . import rest2
 from .config import Config
 from .paths import paths
 from .restraints import check_phase_sharing
@@ -289,12 +291,21 @@ def _compute_per_tag(cfg: Config, tag: str, method: str = "ti-block") -> dict:
     fe_r, sem_r = _phase(+1, "release")
     fe_ref = -1 * res["ref_state_work"]
 
-    fe_bind = float(_strip_units(fe_a + fe_p + fe_r + fe_ref))
+    # REST2: work of changing the guest scaling along the pull, W_rest2 =
+    # ∫<dU/ds> ds (bound → unbound, like the pull restraint work), reported
+    # with the same binding-cycle sign as fe_pull: fe_rest2 = -W_rest2.
+    rest2_res = _rest2_for_tag(cfg, T, guest, tag)
+    fe_x = sem_x = 0.0
+    if rest2_res is not None:
+        fe_x, sem_x = -rest2_res["W"], rest2_res["sem"]
+
+    fe_bind = float(_strip_units(fe_a + fe_p + fe_r + fe_ref) + fe_x)
     sem_bind = float(
         np.sqrt(
             _strip_units(sem_a) ** 2
             + _strip_units(sem_p) ** 2
             + _strip_units(sem_r) ** 2
+            + sem_x**2
         )
     )
 
@@ -308,7 +319,7 @@ def _compute_per_tag(cfg: Config, tag: str, method: str = "ti-block") -> dict:
         except Exception as e:
             logger.warning(f"[{tag}] {phase}: breakdown/convergence skipped: {e}")
 
-    return {
+    out = {
         "fe_bind": fe_bind,
         "sem": sem_bind,
         "fe_attach": float(_strip_units(fe_a)),
@@ -321,6 +332,42 @@ def _compute_per_tag(cfg: Config, tag: str, method: str = "ti-block") -> dict:
         "breakdown": breakdown,
         "convergence": convergence,
     }
+    if rest2_res is not None:
+        out["fe_rest2"] = float(fe_x)
+        out["sem_rest2"] = float(sem_x)
+        breakdown["rest2"] = rest2_res
+    return out
+
+
+def _rest2_for_tag(cfg: Config, T, guest, tag: str) -> dict | None:
+    """W_rest2 for a tag from the pull windows' rest2.json / rest2_duds.dat
+    (the on-disk record, not the config), or None if the tag has no REST2
+    windows. Raises if REST2 windows lack dU/ds data, or if the config asks
+    for rest2 but the windows were built without it."""
+    from paprika.restraints.restraints import create_window_list
+
+    pull = [w for w in create_window_list(guest) if w.startswith("p")]
+    has = [rest2.read_meta(T.windows_dir / w) is not None for w in pull]
+    if not any(has):
+        if cfg.rest2:
+            raise RuntimeError(
+                f"[{tag}] config has rest2: true but no pull window has "
+                f"{rest2.META} — the windows were built without REST2"
+            )
+        return None
+    if not all(has):
+        missing = [w for w, h in zip(pull, has) if not h]
+        raise RuntimeError(f"[{tag}] REST2 metadata missing for {missing}")
+    res = rest2.rest2_work(
+        T.windows_dir,
+        pull,
+        frames=lambda d: dcd_frame_count(d / "production.dcd"),
+    )
+    logger.info(
+        f"[{tag}] REST2: W_rest2 = {res['W']:+.3f} ± {res['sem']:.3f} kcal/mol "
+        f"over {len(pull)} pull windows (s = {min(res['s']):.3f}..1)"
+    )
+    return res
 
 
 # ── Plotting ─────────────────────────────────────────────────────────────────
@@ -476,10 +523,19 @@ def _apply_phase_sharing(
     for consumer in shared_applied:
         r = per_tag[consumer]
         r["fe_bind"] = float(
-            r["fe_attach"] + r["fe_pull"] + r["fe_release"] + r["fe_ref"]
+            r["fe_attach"]
+            + r["fe_pull"]
+            + r["fe_release"]
+            + r["fe_ref"]
+            + r.get("fe_rest2", 0.0)
         )
         r["sem"] = float(
-            np.sqrt(r["sem_attach"] ** 2 + r["sem_pull"] ** 2 + r["sem_release"] ** 2)
+            np.sqrt(
+                r["sem_attach"] ** 2
+                + r["sem_pull"] ** 2
+                + r["sem_release"] ** 2
+                + r.get("sem_rest2", 0.0) ** 2
+            )
         )
     return shared_applied
 
@@ -510,6 +566,8 @@ def _flag_suspicious_tags(
         fe_pull = r.get("fe_pull")
         if fe_pull is None:
             continue
+        # With REST2 the physical pull work includes the scaling work.
+        fe_pull = fe_pull + r.get("fe_rest2", 0.0)
         if fe_pull > pull_threshold:
             w_pull_raw = -fe_pull
             flagged[tag] = (
@@ -639,6 +697,17 @@ def _write_summary(
             f'{r["fe_release"]:>+8.2f} ± {r["sem_release"]:<5.2f}{r_share:<4} '
             f'{r["fe_ref"]:>+8.2f}'
         )
+    rest2_tags = [t for t in per_tag if "fe_rest2" in per_tag[t]]
+    if rest2_tags:
+        L.append("")
+        L.append("REST2 scaling work along the pull (included in ΔG, kcal/mol):")
+        for tag in rest2_tags:
+            r = per_tag[tag]
+            L.append(
+                f"  {tag:<6} fe_rest2 = {r['fe_rest2']:+8.2f} ± {r['sem_rest2']:.2f}"
+                f"   (pull restraint {r['fe_pull']:+.2f} + rest2 = "
+                f"{r['fe_pull'] + r['fe_rest2']:+.2f})"
+            )
     if shared_applied:
         L.append("")
         L.append("Phase sharing applied:")

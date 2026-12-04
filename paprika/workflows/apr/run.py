@@ -20,12 +20,19 @@ import openmm
 import openmm.app as app
 import openmm.unit as unit
 
+from ..common.engine import (
+    check_cupotential_box,
+    convert_system,
+    langevin_integrator,
+    monte_carlo_barostat,
+)
 from ..common.openmm_run import (
     atomic_write_text,
     dcd_frame_count,
     make_simulation,
     truncate_dcd,
 )
+from . import rest2
 from .config import Config
 from .dispatch import run_window_pool
 from .paths import paths
@@ -265,11 +272,19 @@ def _window_simulation(
     with open(window_dir / "system.xml") as f:
         system = openmm.XmlSerializer.deserialize(f.read())
     coords = app.PDBFile(str(window_dir / pdb_name))
-    if system.usesPeriodicBoundaryConditions():
-        system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, temp))
-    integrator = openmm.LangevinMiddleIntegrator(
-        temp, 1.0 / unit.picoseconds, timestep_ps_ * unit.picoseconds
-    )
+    meta = _rest2_meta(cfg, window_dir, system)
+    if cfg.engine == "openmm":
+        if system.usesPeriodicBoundaryConditions():
+            system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, temp))
+        integrator = openmm.LangevinMiddleIntegrator(
+            temp, 1.0 / unit.picoseconds, timestep_ps_ * unit.picoseconds
+        )
+    else:
+        system.addForce(monte_carlo_barostat(cfg.engine, 1.0 * unit.bar, temp))
+        system = convert_system(system, cfg.engine)
+        integrator = langevin_integrator(
+            cfg.engine, temp, 1.0 / unit.picoseconds, timestep_ps_ * unit.picoseconds
+        )
     sim = make_simulation(
         coords.topology,
         system,
@@ -278,7 +293,36 @@ def _window_simulation(
         device_index=gpu_index,
     )
     sim.context.setPositions(coords.positions)
+    if meta is not None:
+        # Context parameters are not part of the saved States, so the window's
+        # scale is (re)applied on every Context from rest2.json.
+        rest2.set_scale(sim.context, float(meta["s"]))
     return sim
+
+
+def _rest2_meta(cfg: Config, window_dir: Path, system) -> dict | None:
+    """rest2.json of a REST2 window (None otherwise), after checking that the
+    system, the metadata and the config agree."""
+    meta = rest2.read_meta(window_dir)
+    in_system = rest2.has_rest2(system)
+    if (meta is not None) != in_system:
+        raise RuntimeError(
+            f"[{window_dir.name}] rest2.json and system.xml disagree about REST2 "
+            f"— delete system.xml (and rest2.json) and rerun init"
+        )
+    is_pull = window_dir.name.startswith("p")
+    if is_pull and bool(cfg.rest2) != (meta is not None):
+        raise RuntimeError(
+            f"[{window_dir.name}] config has rest2: {cfg.rest2} but the window "
+            f"was built {'with' if meta else 'without'} REST2 — rebuild the "
+            f"pull windows' system.xml (init) or restore the config"
+        )
+    return meta
+
+
+def _check_box(cfg: Config, window_dir: Path, box_vectors, fresh: bool) -> None:
+    if cfg.engine == "cupotential" and box_vectors is not None:
+        check_cupotential_box(box_vectors, 0.9, fresh=fresh, where=window_dir.name)
 
 
 def _write_pdb(sim: app.Simulation, state, path: Path) -> None:
@@ -295,6 +339,13 @@ def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> No
         return
     temp = float(cfg.temperature_K) * unit.kelvin
     sim = _window_simulation(cfg, window_dir, "system.pdb", 0.002, gpu_index)
+    if sim.system.usesPeriodicBoundaryConditions():
+        _check_box(
+            cfg,
+            window_dir,
+            sim.context.getState().getPeriodicBoxVectors(),
+            fresh=not window_dir.name.startswith("a"),
+        )
 
     _minimize_with_clash_recovery(sim, window_dir)
     _unjam(cfg, sim, window_dir)
@@ -385,6 +436,15 @@ def _resume_point(window_dir: Path) -> tuple[int, str | None]:
             f"checkpoint is at frame {frames} — trajectory lost data; refusing "
             f"to resume (delete production.* to redo this window)"
         )
+    if rest2.read_meta(window_dir) is not None:
+        n_duds = rest2.duds_count(window_dir)
+        if n_duds < frames:
+            raise RuntimeError(
+                f"[{window_dir.name}] {rest2.DUDS} has {n_duds} records but the "
+                f"checkpoint is at frame {frames} — REST2 dU/ds data lost; "
+                f"refusing to resume (delete production.* and {rest2.DUDS} to "
+                f"redo this window)"
+            )
     return frames, state_xml
 
 
@@ -442,10 +502,12 @@ def _run_production(cfg: Config, window_dir: Path, ns: float, gpu_index: str) ->
 
     dcd = window_dir / "production.dcd"
     if start_frames == 0:
-        for stale in ("production.dcd", CHECKPOINT, "production.rst"):
+        for stale in ("production.dcd", CHECKPOINT, "production.rst", rest2.DUDS):
             (window_dir / stale).unlink(missing_ok=True)
     else:
         truncate_dcd(dcd, start_frames)
+        if rest2.read_meta(window_dir) is not None:
+            rest2.truncate_duds(window_dir, start_frames)
         if start_chk is not None:
             atomic_write_text(chk, start_chk)
         else:
@@ -479,6 +541,7 @@ def _production_pass(
         return
 
     sim = _window_simulation(cfg, window_dir, "minimized.pdb", timestep_ps_, gpu_index)
+    meta = rest2.read_meta(window_dir)
     if state_xml is not None:
         if dcd_frame_count(dcd) > frames:
             logger.warning(
@@ -489,6 +552,8 @@ def _production_pass(
         # OpenMM bumps the header before writing a frame, so a crash mid-frame
         # leaves header = N+1 plus a partial record that an append would follow.
         truncate_dcd(dcd, frames)
+        if meta is not None:
+            rest2.truncate_duds(window_dir, frames)
         sim.context.setState(openmm.XmlSerializer.deserialize(state_xml))
         logger.info(
             f"[{window_dir.name}] extending production "
@@ -498,15 +563,34 @@ def _production_pass(
         # No checkpoint: any DCD on disk is an orphan of a pass that died
         # before its first checkpoint — start over from equilibration.
         dcd.unlink(missing_ok=True)
+        (window_dir / rest2.DUDS).unlink(missing_ok=True)
         with open(window_dir / "equilibration.rst") as f:
             sim.context.setState(openmm.XmlSerializer.deserialize(f.read()))
         logger.info(
             f"[{window_dir.name}] production {ns} ns (fresh, "
             f"{timestep_ps_ * 1000:.1f} fs timestep)"
         )
+    if sim.system.usesPeriodicBoundaryConditions():
+        _check_box(
+            cfg,
+            window_dir,
+            sim.context.getState().getPeriodicBoxVectors(),
+            fresh=False,
+        )
     # Report schedule is relative to this pass.
     sim.currentStep = 0
     sim.reporters.append(app.DCDReporter(str(dcd), report_steps, append=frames > 0))
+    duds_reporter = None
+    if meta is not None:
+        # Same interval as the DCD → one dU/ds record per frame.
+        duds_reporter = rest2.Rest2Reporter(
+            window_dir / rest2.DUDS,
+            report_steps,
+            float(meta["s"]),
+            float(meta.get("delta", rest2.DELTA)),
+            append=frames > 0,
+        )
+        sim.reporters.append(duds_reporter)
     sim.reporters.append(
         app.StateDataReporter(
             open(window_dir / "production.log", "a" if frames > 0 else "w"),
@@ -525,6 +609,8 @@ def _production_pass(
         n = min(chunk_frames, target - frames)
         sim.step(n * report_steps)
         frames += n
+        if duds_reporter is not None:
+            duds_reporter.sync()
         # Unwrapped: restraint forces are non-periodic.
         state = sim.context.getState(
             getPositions=True, getVelocities=True, enforcePeriodicBox=False
@@ -535,6 +621,8 @@ def _production_pass(
         window_dir / "production.rst", openmm.XmlSerializer.serialize(state)
     )
     _write_pdb(sim, state, window_dir / "production.pdb")
+    if duds_reporter is not None:
+        duds_reporter.close()
 
 
 def _is_shared_window(cfg: Config, tag: str, window: str) -> tuple[bool, str]:

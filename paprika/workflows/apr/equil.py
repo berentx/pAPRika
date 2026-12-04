@@ -22,6 +22,12 @@ import parmed as pmd
 
 from paprika.restraints.openmm import apply_positional_restraints
 
+from ..common.engine import (
+    check_cupotential_box,
+    convert_system,
+    langevin_integrator,
+    monte_carlo_barostat,
+)
 from ..common.openmm_run import make_simulation
 from .config import Config
 from .paths import paths
@@ -114,9 +120,19 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     temp = float(cfg.temperature_K) * unit.kelvin
     dt_ps = cfg.timestep_ps()
 
-    integrator = openmm.LangevinMiddleIntegrator(
-        temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
-    )
+    if cfg.engine == "openmm":
+        integrator = openmm.LangevinMiddleIntegrator(
+            temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
+        )
+    else:
+        if inpcrd.boxVectors is not None:
+            check_cupotential_box(
+                inpcrd.boxVectors, 0.9, fresh=True, where=f"{tag} equilibration"
+            )
+        system = convert_system(system, cfg.engine)
+        integrator = langevin_integrator(
+            cfg.engine, temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
+        )
     sim = make_simulation(
         prmtop.topology,
         system,
@@ -154,7 +170,10 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     if cfg.implicit:
         logger.info(f"[{tag}]   implicit solvent: no NPT stage")
     else:
-        barostat = openmm.MonteCarloBarostat(1.0 * unit.atmosphere, temp, 25)
+        if cfg.engine == "openmm":
+            barostat = openmm.MonteCarloBarostat(1.0 * unit.atmosphere, temp, 25)
+        else:
+            barostat = monte_carlo_barostat(cfg.engine, 1.0 * unit.atmosphere, temp, 25)
         system.addForce(barostat)
         sim.context.reinitialize(preserveState=True)
         logger.info(
