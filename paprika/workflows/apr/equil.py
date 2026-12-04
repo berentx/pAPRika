@@ -100,7 +100,11 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
         temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
     )
     sim = make_simulation(
-        prmtop.topology, system, integrator, platform="CUDA", device_index=gpu_index
+        prmtop.topology,
+        system,
+        integrator,
+        platform=cfg.platform,
+        device_index=gpu_index,
     )
     sim.context.setPositions(inpcrd.positions)
     if inpcrd.boxVectors is not None:
@@ -136,7 +140,7 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     sim.step(npt_steps)
 
     state = sim.context.getState(
-        getPositions=True, getVelocities=True, enforcePeriodicBox=True
+        getPositions=True, getVelocities=True, enforcePeriodicBox=False
     )
     positions = state.getPositions()
     bv = state.getPeriodicBoxVectors()
@@ -160,6 +164,11 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     )
     out.box = [a, b, c, alpha, beta, gamma]
 
-    out.save(str(T.equil_pdb), overwrite=True)
-    out.save(str(T.equil_rst7), format="rst7", overwrite=True)
+    # temp + rename: equil.{pdb,rst7} existing means equilibration finished.
+    tmp_pdb = T.equil_pdb.with_name("equil_tmp.pdb")
+    tmp_rst = T.equil_rst7.with_name("equil_tmp.rst7")
+    out.save(str(tmp_pdb), overwrite=True)
+    out.save(str(tmp_rst), format="rst7", overwrite=True)
+    os.replace(tmp_pdb, T.equil_pdb)
+    os.replace(tmp_rst, T.equil_rst7)
     logger.info(f"[{tag}] equil → {T.equil_pdb}")

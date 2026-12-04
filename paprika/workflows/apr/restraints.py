@@ -86,6 +86,22 @@ def setup_static_restraints(
     return static
 
 
+def host_monomer_atom_names(host_mol):
+    """Atom names (from PDB residue info) of the host residue, indexed like
+    host_mol; raises if names are missing or not unique (masks are built
+    from names, so they must identify atoms unambiguously)."""
+    names = []
+    for atom in host_mol.GetAtoms():
+        info = atom.GetPDBResidueInfo()
+        if info is None:
+            raise RuntimeError("host molecule has no PDB atom names")
+        names.append(info.GetName().strip())
+    dup = sorted({n for n in names if names.count(n) > 1})
+    if dup:
+        raise RuntimeError(f"host atom names are not unique: {dup}")
+    return names
+
+
 def setup_host_conformational_restraints(
     structure,
     host_mask,
@@ -95,45 +111,44 @@ def setup_host_conformational_restraints(
     attach_fractions,
     release_fractions,
     fc=6.0,
-    flat_bottom_width=0.0,
 ):
     """
     Per-glucopyranose dihedral restraints that hold host conformation.
     Two dihedrals per monomer (O5-C1-O1-C4 and C1-O1-C4-C5 across the
-    glycosidic linkage).
-
-    flat_bottom_width: half-width (degrees) of the flat region.  When > 0,
-    the potential is zero inside [target - width, target + width] and
-    harmonic outside.  0 (default) gives a pure harmonic (r2 = r3 = target).
+    glycosidic linkage). Masks are built from host atom NAMES
+    (`<host_mask>@<name>`), so they do not depend on global atom serials.
     """
+    names = host_monomer_atom_names(host_mol)
 
-    def _apply_flat_bottom(r, target, width):
-        if width > 0.0:
-            from openff.units import unit as openff_unit
-
-            # paprika's apply_dat_restraint calls to_openmm() on custom r2/r3
-            # in the attach phase, which requires an OpenFF Quantity, not a float.
-            r.custom_restraint_values["r2"] = (target - width) * openff_unit.degree
-            r.custom_restraint_values["r3"] = (target + width) * openff_unit.degree
+    def m(idx):
+        return f"{host_mask}@{names[idx]}"
 
     out = []
     n = len(monomers)
     for i in range(n):
-        O5 = f"{host_mask}@{monomers[i][0]+1}"
-        C1 = f"{host_mask}@{monomers[i][1]+1}"
-        O1 = f"{host_mask}@{monomers[i][2]+1}"
+        O5 = m(monomers[i][0])
+        C1 = m(monomers[i][1])
+        O1 = m(monomers[i][2])
 
         o1 = host_mol.GetAtomWithIdx(monomers[i][2])
-        nbr = [
+        nbrs = [
             nb.GetIdx() for nb in o1.GetNeighbors() if nb.GetIdx() not in monomers[i]
-        ].pop()
-        for j in range(n):
-            if i == j:
-                continue
-            if nbr in monomers[j]:
-                break
-        C4n = f"{host_mask}@{monomers[j][5]+1}"
-        C5n = f"{host_mask}@{monomers[j][6]+1}"
+        ]
+        if len(nbrs) != 1:
+            raise RuntimeError(
+                f"monomer {i}: glycosidic O1 ({names[monomers[i][2]]}) has "
+                f"{len(nbrs)} neighbours outside its ring (expected 1)"
+            )
+        nbr = nbrs[0]
+        js = [j for j in range(n) if j != i and nbr in monomers[j]]
+        if len(js) != 1:
+            raise RuntimeError(
+                f"monomer {i}: no neighbouring monomer contains atom "
+                f"{names[nbr]} bonded to glycosidic O1 {names[monomers[i][2]]}"
+            )
+        j = js[0]
+        C4n = m(monomers[j][5])
+        C5n = m(monomers[j][6])
 
         r = restraints.DAT_restraint()
         r.mask1, r.mask2, r.mask3, r.mask4 = O5, C1, O1, C4n
@@ -150,7 +165,6 @@ def setup_host_conformational_restraints(
         r.release["target"] = 108.7
         r.release["fraction_list"] = release_fractions
         r.initialize()
-        _apply_flat_bottom(r, 108.7, flat_bottom_width)
         out.append(r)
 
         r = restraints.DAT_restraint()
@@ -168,7 +182,6 @@ def setup_host_conformational_restraints(
         r.release["target"] = -112.5
         r.release["fraction_list"] = release_fractions
         r.initialize()
-        _apply_flat_bottom(r, -112.5, flat_bottom_width)
         out.append(r)
     return out
 
@@ -325,3 +338,69 @@ def setup_guest_restraints(
     out.append(r)
 
     return out
+
+
+# ── Phase sharing validation ─────────────────────────────────────────────────
+
+
+def _magnitudes(x):
+    if x is None:
+        return None
+    if hasattr(x, "magnitude"):
+        x = x.magnitude
+    return np.round(np.asarray(x, dtype=float), 8).tolist()
+
+
+def changing_restraint_signature(restraint_list, phase: str) -> list:
+    """(atom indices, targets, force constants) of every restraint whose
+    target or force constant varies across the windows of `phase` — the only
+    restraints that contribute to that phase's TI integral."""
+    sig = []
+    for r in restraint_list:
+        ph = r.phase[phase]
+        targets, fcs = _magnitudes(ph["targets"]), _magnitudes(ph["force_constants"])
+        changing = any(
+            v is not None and len(v) > 1 and max(v) - min(v) > 1e-9
+            for v in (targets, fcs)
+        )
+        if changing:
+            idx = tuple(
+                tuple(int(i) for i in ix) if ix is not None else None
+                for ix in (r.index1, r.index2, r.index3, r.index4)
+            )
+            sig.append((idx, targets, fcs))
+    return sig
+
+
+def check_phase_sharing(cfg, P, tags) -> dict:
+    """Validate cfg.share_phases for the active tags and return the
+    {phase: {consumer: source}} pairs that will actually be shared (source
+    in cfg.tags, consumer in `tags`). Raises RuntimeError if a consumer's
+    changing restraints differ from its source's in that phase."""
+    from paprika.io import load_restraints
+
+    active: dict = {}
+    for phase, mapping in (cfg.share_phases or {}).items():
+        for consumer, source in (mapping or {}).items():
+            if consumer == source or consumer not in tags or source not in cfg.tags:
+                continue
+            sigs = []
+            for t in (source, consumer):
+                T = P.tag(t)
+                if not T.guest_restraints_json.exists():
+                    raise RuntimeError(
+                        f"share_phases.{phase}: {t} has no restraints yet — run "
+                        f"init for both {source} and {consumer}"
+                    )
+                rl = load_restraints(filepath=str(T.guest_restraints_json))
+                rl += load_restraints(filepath=str(T.host_restraints_json))
+                sigs.append(changing_restraint_signature(rl, phase))
+            if sigs[0] != sigs[1]:
+                raise RuntimeError(
+                    f"share_phases.{phase}: {consumer} cannot reuse {source} — "
+                    f"the restraints that change during {phase} differ (atom "
+                    f"indices, targets or force constants), e.g. different G1 "
+                    f"anchors. Remove this entry from share_phases."
+                )
+            active.setdefault(phase, {})[consumer] = source
+    return active

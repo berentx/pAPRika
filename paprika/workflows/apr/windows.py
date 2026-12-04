@@ -42,24 +42,6 @@ from .restraints import (
 logger = logging.getLogger("windows")
 
 
-def _pull_distances_and_ks(cfg: Config) -> tuple[np.ndarray, np.ndarray]:
-    """Return (pull_distances, k_per_window) arrays.
-
-    If cfg.pull_schedule is set, zones define non-uniform spacing and per-zone
-    k_dist values. Otherwise falls back to uniform np.arange(r0, r1, offset)
-    with uniform k_dist.
-    """
-    if cfg.pull_schedule:
-        dists, ks = [], []
-        for zone in cfg.pull_schedule:
-            rs = np.round(np.arange(zone["r_start"], zone["r_end"], zone["delta"]), 6)
-            dists.extend(rs.tolist())
-            ks.extend([float(zone["k_dist"])] * len(rs))
-        return np.array(dists), np.array(ks)
-    dists = np.arange(cfg.r0, cfg.r1 + cfg.pull_offset, cfg.pull_offset)
-    return dists, np.full(len(dists), float(cfg.k_dist))
-
-
 # ── Anchor + restraint setup ──────────────────────────────────────────────────
 
 
@@ -78,6 +60,14 @@ def _resolve_atom_idx(struct: pmd.Structure, mask: str) -> int:
     return indices[0]
 
 
+def host_anchor_mask(cfg: Config, structure: pmd.Structure, name: str) -> str:
+    """AMBER mask for host anchor atom `name`; raises unless it selects
+    exactly one atom of the host residue."""
+    mask = f":{cfg.host_resname}&@{name}"
+    _resolve_atom_idx(structure, mask)
+    return mask
+
+
 def _build_restraints_for_tag(cfg: Config, tag: str):
     """Build static + host conformational + guest restraints for `tag`.
 
@@ -92,38 +82,21 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
     structure = pmd.load_file(str(T.solvated_top), str(T.equil_rst7), structure=True)
     logger.info(f"[{tag}] restraint reference: equil (idealized axis, guest at r0)")
 
-    # Window schedule (mirrors apr/init.py)
+    # Window schedule. Release windows (and host conformational restraints)
+    # exist iff cfg.has_host_conformational().
     attach_fractions = [float(x) / 100 for x in cfg.attach_fractions.split()]
-    # Release phase only exists when host conformational restraints are active
-    # (h1/h2/h3 explicitly set). Without host restraints, release = 0.
-    has_host_conf = bool(cfg.h1 and cfg.h2 and cfg.h3 and cfg.host_fc > 0.0)
+    has_host_conf = cfg.has_host_conformational()
     release_fractions = (
         [float(x) / 100 for x in cfg.release_fractions.split()][::-1]
         if has_host_conf
         else []
     )
-    pull_distances, k_per_win = _pull_distances_and_ks(cfg)
+    pull_distances = cfg.pull_distances()
     windows = (len(attach_fractions), len(pull_distances), len(release_fractions))
     logger.info(f"[{tag}] windows attach/pull/release = {windows}")
 
-    # Detect host monomers via SMARTS (for both H-anchor auto-pick and host
-    # conformational restraints).
     host_mask = f":{cfg.host_resname}"
-    host_pdb = T.complex_dir / "apr_host.pdb"
-    structure[host_mask].save(str(host_pdb), overwrite=True)
-    host_mol = Chem.MolFromPDBFile(str(host_pdb), removeHs=False)
-    monomers = host_mol.GetSubstructMatches(Chem.MolFromSmarts(GLUCOPYRANOSE))
-    if not (6 <= len(monomers) <= 8):
-        raise RuntimeError(f"expected 6–8 glucopyranose monomers, got {len(monomers)}")
-
-    # H anchors (user-specified or auto-pick from monomers)
-    if cfg.h1 and cfg.h2 and cfg.h3:
-        H1, H2, H3 = (f"{host_mask}&@{x}" for x in (cfg.h1, cfg.h2, cfg.h3))
-    else:
-        H1 = f"{host_mask}&@{monomers[0][1]+1}"
-        H2 = f"{host_mask}&@{monomers[2][1]+1}"
-        H3 = f"{host_mask}&@{monomers[-2][1]+1}"
-
+    H1, H2, H3 = (host_anchor_mask(cfg, structure, x) for x in (cfg.h1, cfg.h2, cfg.h3))
     G1 = f":{cfg.guest_resname}&@{g1}"
     G2 = f":{cfg.guest_resname}&@{g2}"
     D1, D2, D3 = ":DM1", ":DM2", ":DM3"
@@ -141,8 +114,18 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
         G2,
         k_host_dist=cfg.k_host_static,
     )
-    host_conf = (
-        setup_host_conformational_restraints(
+    host_conf = []
+    if has_host_conf:
+        # Detect host monomers via SMARTS on the host residue as built.
+        host_pdb = T.complex_dir / "apr_host.pdb"
+        structure[host_mask].save(str(host_pdb), overwrite=True)
+        host_mol = Chem.MolFromPDBFile(str(host_pdb), removeHs=False)
+        monomers = host_mol.GetSubstructMatches(Chem.MolFromSmarts(GLUCOPYRANOSE))
+        if not (6 <= len(monomers) <= 8):
+            raise RuntimeError(
+                f"expected 6–8 glucopyranose monomers, got {len(monomers)}"
+            )
+        host_conf = setup_host_conformational_restraints(
             structure,
             host_mask,
             monomers,
@@ -151,12 +134,7 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
             attach_fractions,
             release_fractions,
             fc=cfg.host_fc,
-            flat_bottom_width=cfg.host_fc_flat_width,
         )
-        if has_host_conf
-        else []
-    )
-    r1_eff = float(pull_distances[-1]) if cfg.pull_schedule else cfg.r1
     target_list = pull_distances.tolist() if cfg.pull_schedule else None
     guest = setup_guest_restraints(
         structure,
@@ -165,7 +143,7 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
         G1,
         G2,
         initial_distance=cfg.r0,
-        final_distance=r1_eff,
+        final_distance=cfg.max_pull_distance(),
         windows=list(windows),
         attach_fractions=attach_fractions,
         release_fractions=release_fractions,
@@ -173,21 +151,6 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
         k_angle=cfg.k_angle,
         target_list=target_list,
     )
-
-    # Override per-window pull force constants when pull_schedule specifies
-    # zone-specific k_dist values.
-    if cfg.pull_schedule:
-        from openff.units import unit as openff_unit
-
-        k_units = openff_unit.kcal / openff_unit.mol / openff_unit.angstrom**2
-        guest[0].phase["pull"]["force_constants"] = (
-            np.array([float(k) for k in k_per_win]) * k_units
-        )
-        logger.info(
-            f"[{tag}] pull schedule: {len(pull_distances)} windows, "
-            f"k range [{k_per_win.min():.1f}, {k_per_win.max():.1f}] "
-            f"kcal/mol/Å²"
-        )
 
     # Persist
     T.windows_dir.mkdir(parents=True, exist_ok=True)
@@ -249,7 +212,7 @@ def _seed_pull_windows_by_translation(cfg: Config, tag: str, masks: dict) -> Non
         f"{box[0]:.1f} x {box[1]:.1f} x {box[2]:.1f} Å"
     )
 
-    pull_distances, _ = _pull_distances_and_ks(cfg)
+    pull_distances = cfg.pull_distances()
     for alpha, r_target in enumerate(pull_distances):
         out_dir = T.windows_dir / f"p{alpha:03d}"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -283,7 +246,7 @@ def _stage_snapshots_for_other_phases(cfg: Config, tag: str) -> None:
     T = P.tag(tag)
     n_attach = len(cfg.attach_fractions.split())
     n_release = len(cfg.release_fractions.split())
-    n_pull = len(_pull_distances_and_ks(cfg)[0])
+    n_pull = len(cfg.pull_distances())
 
     last_pull_dir = T.windows_dir / f"p{n_pull-1:03d}"
 
@@ -298,7 +261,7 @@ def _stage_snapshots_for_other_phases(cfg: Config, tag: str) -> None:
         if not (d / "system.pdb").exists():
             shutil.copy(attach_src_pdb, d / "system.pdb")
             shutil.copy(attach_src_rst7, d / "system.rst7")
-    if cfg.h1 and cfg.h2 and cfg.h3:
+    if cfg.has_host_conformational():
         for r in range(n_release):
             d = T.windows_dir / f"r{r:03d}"
             d.mkdir(parents=True, exist_ok=True)

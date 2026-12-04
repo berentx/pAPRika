@@ -19,7 +19,7 @@ from pathlib import Path
 
 from rdkit import Chem
 
-from .atom_names import match_atom_names
+from .atom_names import load_molecule, match_atom_names, mol2_net_charge
 
 logger = logging.getLogger("param")
 
@@ -30,38 +30,65 @@ GLUCOPYRANOSE = "O1C(O)CCCC1"
 # ── FF detection ─────────────────────────────────────────────────────────────
 
 
-def _load_mol_any(path: Path):
-    suffix = path.suffix.lower()
-    if suffix == ".sdf":
-        return Chem.MolFromMolFile(str(path), removeHs=False)
-    if suffix == ".mol2":
-        return Chem.MolFromMol2File(str(path), removeHs=False)
-    raise ValueError(f"unsupported molecule format: {suffix}")
+BUNDLED_Q4MD_MOL2 = (
+    Path(__file__).resolve().parents[1]
+    / "apr"
+    / "data"
+    / "q4md"
+    / ("host.q4md_charges.mol2")
+)
+
+
+def _heavy_atom_count(mol) -> int:
+    return sum(1 for a in mol.GetAtoms() if a.GetAtomicNum() > 1)
+
+
+def count_glucopyranose(mol) -> int:
+    return len(mol.GetSubstructMatches(Chem.MolFromSmarts(GLUCOPYRANOSE)))
 
 
 def detect_host_ff(host_path: Path) -> str:
     """
     Returns one of:
-      'q4md'        — BCD (exactly 7 glucopyranose monomers); the bundled
-                      q4md mol2 is BCD-specific.
-      'fragmenter'  — α/γ-CD (6 or 8 monomers); use CyclodextrinFragmenter
-                      for fast per-fragment GAFF2 antechamber.
+      'q4md'        — β-CD: exactly 7 glucopyranose monomers AND the same
+                      heavy-atom count as the bundled q4md mol2 (so e.g. a
+                      substituted 7-ring host is not given native β-CD
+                      charges).
+      'fragmenter'  — any other 6/7/8-monomer cyclodextrin; use
+                      CyclodextrinFragmenter for per-fragment antechamber.
       'antechamber' — anything else; whole-molecule antechamber.
+
+    mol2 inputs are read with elements derived from atom names when RDKit
+    cannot parse their atom types (GAFF/Amber-typed mol2), so a GAFF-typed
+    cyclodextrin is still recognised as one.
     """
-    mol = _load_mol_any(host_path)
-    if mol is None:
-        return "antechamber"
-    patt = Chem.MolFromSmarts(GLUCOPYRANOSE)
-    monomers = mol.GetSubstructMatches(patt)
-    n = len(monomers)
+    mol = load_molecule(Path(host_path))
+    n = count_glucopyranose(mol)
     if n == 7:
-        logger.info(f"detected β-cyclodextrin (7 monomers) → bundled q4md charges")
-        return "q4md"
+        ref = load_molecule(BUNDLED_Q4MD_MOL2)
+        n_heavy, n_ref = _heavy_atom_count(mol), _heavy_atom_count(ref)
+        if n_heavy == n_ref:
+            logger.info("detected β-cyclodextrin (7 monomers) → bundled q4md charges")
+            return "q4md"
+        logger.info(
+            f"7-monomer host with {n_heavy} heavy atoms (bundled β-CD has "
+            f"{n_ref}) → fragmenter"
+        )
+        return "fragmenter"
     if n in (6, 8):
         kind = "α" if n == 6 else "γ"
         logger.info(f"detected {kind}-cyclodextrin ({n} monomers) → fragmenter")
         return "fragmenter"
     return "antechamber"
+
+
+def net_charge(path: Path) -> int:
+    """Net charge of an input molecule: summed partial charges for mol2,
+    RDKit formal charge otherwise."""
+    path = Path(path)
+    if path.suffix.lower() == ".mol2":
+        return mol2_net_charge(path)
+    return Chem.GetFormalCharge(load_molecule(path))
 
 
 def detect_guest_ff(guest_resname: str) -> str:
@@ -90,8 +117,7 @@ def _antechamber(
     out_frcmod = output_dir / f"{prefix}.frcmod"
 
     if not out_mol2.exists():
-        m = _load_mol_any(input_path)
-        charge = Chem.GetFormalCharge(m) if m else 0
+        charge = net_charge(input_path)
         cmd = [
             "antechamber",
             "-fi",
@@ -151,8 +177,8 @@ def parametrize_host(cfg, P, host_path: Path, par_dir: Path) -> tuple[Path, Path
     # Explicit overrides win over auto-detection.
     if cfg.host_mol2 and cfg.host_frcmod:
         logger.info(f"host params: copying override {cfg.host_mol2}")
-        shutil.copy(P.root / cfg.host_mol2, out_mol2)
-        shutil.copy(P.root / cfg.host_frcmod, out_frcmod)
+        shutil.copy(cfg.input_path(cfg.host_mol2), out_mol2)
+        shutil.copy(cfg.input_path(cfg.host_frcmod), out_frcmod)
         return out_mol2, out_frcmod
 
     ff = detect_host_ff(host_path)
@@ -160,11 +186,9 @@ def parametrize_host(cfg, P, host_path: Path, par_dir: Path) -> tuple[Path, Path
         shutil.copy(P.data_dir / "q4md" / "host.q4md_charges.mol2", out_mol2)
         shutil.copy(P.data_dir / "q4md" / "host.frcmod", out_frcmod)
     elif ff == "fragmenter":
-        from rdkit.Chem import AllChem as _Chem
-
         from paprika.build.system.fragmenter import CyclodextrinFragmenter
 
-        mol = _load_mol_any(host_path)
+        mol = load_molecule(host_path)
         frag = CyclodextrinFragmenter(mol)
         frag.parametrize(
             output_mol2=str(out_mol2),
@@ -203,8 +227,8 @@ def parametrize_guest(cfg, P, guest_path: Path, par_dir: Path) -> tuple[Path, Pa
     # Explicit overrides win over auto-detection.
     if cfg.guest_mol2 and cfg.guest_frcmod:
         logger.info(f"guest params: copying override {cfg.guest_mol2}")
-        shutil.copy(P.root / cfg.guest_mol2, out_mol2)
-        shutil.copy(P.root / cfg.guest_frcmod, out_frcmod)
+        shutil.copy(cfg.input_path(cfg.guest_mol2), out_mol2)
+        shutil.copy(cfg.input_path(cfg.guest_frcmod), out_frcmod)
         return out_mol2, out_frcmod
 
     ff = detect_guest_ff(cfg.guest_resname)
@@ -237,8 +261,8 @@ def stage_param(cfg, P) -> dict:
     optional parameter overrides; `P` supplies the project directories
     (root, data_dir, host/guest par dirs, complex_pdb).
     """
-    host_path = (P.root / cfg.host).resolve()
-    guest_path = (P.root / cfg.guest).resolve()
+    host_path = cfg.input_path(cfg.host)
+    guest_path = cfg.input_path(cfg.guest)
     if not host_path.exists():
         raise SystemExit(f"host file not found: {host_path}")
     if not guest_path.exists():

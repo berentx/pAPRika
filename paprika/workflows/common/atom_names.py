@@ -18,9 +18,26 @@ logger = logging.getLogger("atom_names")
 # ── mol2 parsing ─────────────────────────────────────────────────────────────
 
 
-def element_from_name(name: str) -> str:
-    """Element symbol guessed from a mol2 atom name (e.g. 'C12' → 'C')."""
-    return re.sub(r"\d+", "", name) or "X"
+_TWO_LETTER = ("Cl", "Br")
+
+
+def element_from_name(name: str, atom_type: str | None = None) -> str:
+    """Element symbol guessed from a mol2 atom name (e.g. 'C12' → 'C').
+
+    Only the leading letters are used: the element is the first letter,
+    except chlorine/bromine, recognised when the name starts with Cl/Br and
+    the atom type (if given) agrees (GAFF 'cl'/'br', Amber 'Cl'/'Br'). This
+    keeps names like 'HO' (hydroxyl H in Lipid21) or 'CL1' typed 'c3' from
+    being read as holmium / chlorine.
+    """
+    letters = re.match(r"[A-Za-z]*", name).group(0)
+    if not letters:
+        return "X"
+    for two in _TWO_LETTER:
+        if letters[:2].lower() == two.lower():
+            if atom_type is None or atom_type.lower().startswith(two.lower()):
+                return two
+    return letters[0].upper()
 
 
 def mol2_atoms(mol2_path: Path) -> list[tuple[str, float, float, float]]:
@@ -58,7 +75,7 @@ def mol2_block_with_elements(mol2_path: Path) -> str:
                 aid, name, x, y, z = parts[:5]
                 # field 5 (idx) = atom type; everything after stays as-is.
                 tail = parts[6:]
-                element = element_from_name(name)
+                element = element_from_name(name, parts[5])
                 line = (
                     f"{int(aid):>7} {name:<8} "
                     f"{float(x):>10.4f} {float(y):>10.4f} {float(z):>10.4f} "
@@ -78,6 +95,74 @@ def mol_from_mol2(mol2_path: Path, sanitize: bool = True) -> Chem.Mol:
     )
     if mol is None:
         raise RuntimeError(f"rdkit failed to parse {mol2_path}")
+    return mol
+
+
+_TRIPOS_TYPE = re.compile(r"^[A-Z][a-z]?(\.[A-Za-z0-9]+)?$")
+
+
+def _mol2_types(mol2_path: Path) -> list[str]:
+    types, in_atom = [], False
+    for line in Path(mol2_path).read_text().splitlines():
+        if line.startswith("@"):
+            in_atom = line.startswith("@<TRIPOS>ATOM")
+            continue
+        parts = line.split()
+        if in_atom and len(parts) >= 6:
+            types.append(parts[5])
+    return types
+
+
+def _has_tripos_types(mol2_path: Path) -> bool:
+    """True if every atom type looks like a Tripos/SYBYL type (C.3, O.co2,
+    H, Cl...) that RDKit's mol2 reader understands; False for GAFF/Amber
+    types (c3, hc, CT, Cg, ...)."""
+    types = _mol2_types(mol2_path)
+    return (
+        bool(types)
+        and all(_TRIPOS_TYPE.match(t) for t in types)
+        and any("." in t for t in types)
+    )
+
+
+def mol2_net_charge(mol2_path: Path) -> int:
+    """Net charge of a mol2 file: the rounded sum of its partial charges."""
+    total, in_atom = 0.0, False
+    for line in Path(mol2_path).read_text().splitlines():
+        if line.startswith("@"):
+            in_atom = line.startswith("@<TRIPOS>ATOM")
+            continue
+        parts = line.split()
+        if in_atom and len(parts) >= 9:
+            total += float(parts[8])
+    return int(round(total))
+
+
+def load_molecule(path: Path) -> Chem.Mol:
+    """RDKit molecule (with Hs) from .sdf/.mol or .mol2. A mol2 that RDKit
+    cannot read natively (GAFF / Amber atom types) is parsed with elements
+    derived from atom names. Raises if the file cannot be parsed."""
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix in (".sdf", ".mol"):
+        mol = Chem.MolFromMolFile(str(path), removeHs=False)
+    elif suffix == ".mol2":
+        mol = None
+        if _has_tripos_types(path):
+            mol = Chem.MolFromMol2File(str(path), removeHs=False)
+        if mol is None:
+            try:
+                mol = mol_from_mol2(path, sanitize=True)
+            except RuntimeError:
+                mol = None
+        if mol is None:
+            mol = mol_from_mol2(path, sanitize=False)
+            mol.UpdatePropertyCache(strict=False)
+            Chem.FastFindRings(mol)
+    else:
+        raise ValueError(f"unsupported molecule format: {suffix}")
+    if mol is None:
+        raise RuntimeError(f"rdkit failed to parse {path}")
     return mol
 
 

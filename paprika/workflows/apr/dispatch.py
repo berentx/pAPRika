@@ -104,6 +104,14 @@ def _entry_run(
     run_window(cfg, tag, window, ns, gpu_index)
 
 
+class JobsFailed(RuntimeError):
+    """Raised by the pools when at least one worker exited non-zero."""
+
+    def __init__(self, msg, failed):
+        super().__init__(msg)
+        self.failed = failed
+
+
 def _dispatch_loop(cfg: Config, jobs: list, entry_fn, label: str) -> None:
     """Generic spawn-pool loop. `jobs` is a list of (args_tuple, log_path).
     entry_fn is called in each subprocess with (*args, log_path).
@@ -121,6 +129,7 @@ def _dispatch_loop(cfg: Config, jobs: list, entry_fn, label: str) -> None:
     if n == 0:
         logger.info(f"[{label}] nothing to do")
         return
+    failed: list = []
 
     logger.info(
         f"[{label}] {n} job(s), {n_gpus} GPU(s) {cuda_gpus}, "
@@ -160,6 +169,7 @@ def _dispatch_loop(cfg: Config, jobs: list, entry_fn, label: str) -> None:
                 if proc.exitcode == 0:
                     msg = f"{lbl}: done (GPU {gpu})"
                 else:
+                    failed.append((lbl, proc.exitcode, str(log_path)))
                     msg = (
                         f"{lbl}: FAILED (exitcode={proc.exitcode}, "
                         f"GPU {gpu}); log: {log_path}"
@@ -199,6 +209,11 @@ def _dispatch_loop(cfg: Config, jobs: list, entry_fn, label: str) -> None:
 
     if bar is not None:
         bar.close()
+    if failed:
+        lines = "\n".join(
+            f"  {lbl}: exitcode={code}, log: {log}" for lbl, code, log in failed
+        )
+        raise JobsFailed(f"[{label}] {len(failed)}/{n} job(s) failed:\n{lines}", failed)
     logger.info(f"[{label}] all jobs complete")
 
 

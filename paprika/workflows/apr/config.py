@@ -12,7 +12,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
+import numpy as np
 import yaml
+
+from ..common.openmm_run import PLATFORMS
 
 try:
     from yaml import CLoader as Loader
@@ -62,17 +65,18 @@ class Config:
         0.5  # pull window spacing (Å) — ignored when pull_schedule is set
     )
 
-    # Adaptive pull-window schedule (overrides r0/r1/pull_offset/k_dist for
-    # pull windows when set). List of zone dicts, each with:
-    #   r_start (Å), r_end (Å), delta (Å spacing), k_dist (kcal/mol/Å²)
-    # Zones must be contiguous and in ascending r order. The last r_end
-    # becomes r1.  Example config.yml entry:
+    # Adaptive pull-window schedule (overrides r1/pull_offset for pull
+    # windows when set). List of zone dicts, each with:
+    #   r_start (Å), r_end (Å), delta (Å spacing), optional k_dist
+    # Zones must be contiguous, ascending, and start at r0. Window targets
+    # are arange(r_start, r_end, delta) per zone, so the last target is the
+    # last zone's r_end - delta. A per-zone k_dist must equal the global
+    # k_dist (non-uniform pull force constants are rejected: attach ends at
+    # k_dist and the TI analysis assumes one pull force constant).
     #
     #   pull_schedule:
-    #     - {r_start: 6.0, r_end: 8.0,  delta: 0.2, k_dist: 15.0}
-    #     - {r_start: 8.0, r_end: 14.0, delta: 0.4, k_dist:  6.0}
-    #     - {r_start: 14.0,r_end: 20.0, delta: 1.0, k_dist:  5.0}
-    #     - {r_start: 20.0,r_end: 24.0, delta: 2.0, k_dist:  5.0}
+    #     - {r_start: 6.0, r_end: 8.0,  delta: 0.2}
+    #     - {r_start: 8.0, r_end: 14.0, delta: 0.4}
     pull_schedule: Optional[List] = None
 
     # Force constants
@@ -81,10 +85,9 @@ class Config:
     k_host_static: float = 20.0  # kcal/mol/Å² — D1↔H1 host-anchor distance
     host_fc: float = 6.0  # kcal/mol/rad² — glycosidic dihedral force constant;
     # 0.0 disables conformational restraints entirely
-    host_fc_flat_width: float = (
-        0.0  # half-width (°) of flat-bottom region for glycosidic
-    )
-    # dihedrals; 0 = pure harmonic (legacy behaviour)
+    # Must be 0: flat-bottom host dihedrals are not implemented correctly
+    # (validation rejects > 0).
+    host_fc_flat_width: float = 0.0
 
     # Dummy geometry
     d0_ang: float = 6.0  # |z| of D1 from origin
@@ -107,6 +110,20 @@ class Config:
     # via `timestep_ps()` — don't set it manually.
     use_hmr: bool = True
     temperature_K: float = 300.0
+    # Per-window restrained equilibration before production (ps, 2 fs step).
+    window_equil_ps: float = 500.0
+    # Production checkpoint interval (ps). The checkpoint records how many
+    # DCD frames it corresponds to, so a resumed/extended run truncates the
+    # DCD back to the checkpoint and never duplicates frames.
+    checkpoint_ps: float = 1000.0
+
+    # OpenMM platform for equilibration and production. CPU / Reference are
+    # for tests and tiny smoke runs.
+    platform: str = "CUDA"
+
+    # Random seed for analysis bootstrapping and orientation-averaging MC,
+    # so repeated analysis is reproducible.
+    analysis_seed: int = 42
 
     # GPU dispatch
     cuda_gpus: List[str] = field(default_factory=lambda: ["0"])
@@ -145,28 +162,15 @@ class Config:
     # window). Default [] → existing projects are unaffected.
     extra_leap_lines: List[str] = field(default_factory=list)
 
-    # Per-phase result sharing across tags. Each {consumer: source} entry
-    # makes the consumer reuse the source's per-phase fe/sem in the final
-    # fe_bind, rather than its own. Justification (only enable where the
-    # physics holds — same restraint masks, same equilibrium target):
-    #   - 'release': only host conformational restraints contribute to the
-    #     release TI integral (guest restraints have constant target/fc and
-    #     thus ∂U/∂λ = 0). Host masks and targets are identical across all
-    #     4 tags, and the unbound state is host-far-from-guest, so release
-    #     is genuinely tag-independent.
-    #   - 'attach' within a u-pair (uu↔ud) or d-pair (du↔dd): same G1 mask
-    #     (C4 within u, O1 within d), mirror-image dummy frame. Bound state
-    #     thermodynamics is mirror-equivalent.
-    # Attach across u/d-pairs (uu↔du, ud↔dd) is NOT sharable because G1
-    # mask differs (C4 vs O1).
-    # This is analysis-side substitution only — all tags still run their
-    # own simulations. Set to {} to disable.
-    share_phases: dict = field(
-        default_factory=lambda: {
-            "release": {"ud": "uu", "du": "uu", "dd": "uu"},
-            "attach": {"ud": "uu", "dd": "du"},
-        }
-    )
+    # Per-phase result sharing across tags: {phase: {consumer: source}} with
+    # phase in {attach, release}. A consumer does not run that phase's
+    # windows and reuses the source's per-phase data/fe/sem. Before sharing,
+    # the restraints that change within the phase (the only ones that
+    # contribute to its TI integral) must have identical atom indices,
+    # targets and force constants in source and consumer — otherwise run /
+    # analysis stop with an error. Default {} (no sharing): the old default
+    # paired tags whose G1 anchors differ (e.g. uu/ud attach).
+    share_phases: dict = field(default_factory=dict)
 
     # Optional attach-phase guest wall restraint. When `wall_enabled`, an
     # upper-walls (host_COM ↔ G1) distance restraint is applied during ALL
@@ -183,20 +187,145 @@ class Config:
     # Optional explicit parameter overrides — when set, skip antechamber /
     # fragmenter / bundled q4md and copy these files directly. Use to
     # reproduce a published setup with its exact charges and bonded params.
-    # Paths are relative to the project root (config.yml's directory).
-    host_mol2: "Optional[str]" = None
-    host_frcmod: "Optional[str]" = None
-    guest_mol2: "Optional[str]" = None
-    guest_frcmod: "Optional[str]" = None
+    # Relative paths (like host/guest/complex) resolve against the directory
+    # of config.yml.
+    host_mol2: Optional[str] = None
+    host_frcmod: Optional[str] = None
+    guest_mol2: Optional[str] = None
+    guest_frcmod: Optional[str] = None
+
+    # Internal (not a YAML key): directory of the loaded config file, used to
+    # resolve relative input paths. Carried to dispatch workers by to_dict().
+    config_dir: Optional[str] = None
+
+    @classmethod
+    def yaml_keys(cls) -> list[str]:
+        return [f for f in cls.__dataclass_fields__ if f not in INTERNAL_FIELDS]
 
     @classmethod
     def from_yaml(cls, path: Path) -> "Config":
+        path = Path(path)
         with open(path) as f:
             data = yaml.load(f, Loader=Loader) or {}
-        # Filter to known fields so unknown keys don't crash
-        known = {f.name for f in cls.__dataclass_fields__.values()}
-        data = {k: v for k, v in data.items() if k in known}
-        return cls(**data)
+        if not isinstance(data, dict):
+            raise ConfigError(f"{path}: expected a mapping of config keys")
+        unknown = sorted(set(data) - set(cls.yaml_keys()))
+        if unknown:
+            raise ConfigError(
+                f"{path}: unknown config key(s): {', '.join(unknown)}. "
+                f"Run `config --template` for the list of valid keys."
+            )
+        cfg = cls(**data)
+        cfg.config_dir = str(path.resolve().parent)
+        return cfg
+
+    def input_path(self, value: str | Path) -> Path:
+        """Resolve an input file path from the config: absolute paths as-is,
+        relative ones against the config file's directory (cwd if the
+        config was not loaded from a file)."""
+        p = Path(value)
+        if p.is_absolute():
+            return p
+        base = Path(self.config_dir) if self.config_dir else Path.cwd()
+        return (base / p).resolve()
+
+    def validate(self) -> None:
+        """Raise ConfigError for missing or unsupported settings."""
+        errors = []
+        missing = [k for k in ("h1", "h2", "h3") if not getattr(self, k)]
+        if missing:
+            errors.append(
+                f"host anchors {', '.join(missing)} not set: h1, h2 and h3 must "
+                f"all be host atom names (run `config --host ... --guest ...` "
+                f"to detect them)"
+            )
+        if not self.tags:
+            errors.append("tags must list at least one orientation tag")
+        bad_tags = [t for t in self.tags if t not in TAGS]
+        if bad_tags:
+            errors.append(f"unknown tag(s) {bad_tags}; valid: {list(TAGS)}")
+        if self.platform not in PLATFORMS:
+            errors.append(f"platform {self.platform!r} not in {list(PLATFORMS)}")
+        if self.host_fc_flat_width > 0:
+            errors.append(
+                "host_fc_flat_width > 0 is not supported (flat-bottom host "
+                "dihedral restraints are not implemented correctly); use 0"
+            )
+        if self.host_fc < 0:
+            errors.append("host_fc must be >= 0")
+        errors += self._pull_schedule_errors()
+        errors += self._share_phases_errors()
+        if errors:
+            raise ConfigError("invalid config:\n  - " + "\n  - ".join(errors))
+
+    def _pull_schedule_errors(self) -> list[str]:
+        if not self.pull_schedule:
+            return []
+        errs = []
+        prev_end = None
+        for i, z in enumerate(self.pull_schedule):
+            if not isinstance(z, dict) or not {"r_start", "r_end", "delta"} <= set(z):
+                errs.append(f"pull_schedule[{i}] needs r_start, r_end, delta")
+                continue
+            extra = set(z) - {"r_start", "r_end", "delta", "k_dist"}
+            if extra:
+                errs.append(f"pull_schedule[{i}] has unknown key(s) {sorted(extra)}")
+            if "k_dist" in z and float(z["k_dist"]) != float(self.k_dist):
+                errs.append(
+                    f"pull_schedule[{i}].k_dist={z['k_dist']} differs from "
+                    f"k_dist={self.k_dist}: non-uniform pull force constants "
+                    f"are not supported"
+                )
+            if not (float(z["delta"]) > 0 and float(z["r_end"]) > float(z["r_start"])):
+                errs.append(f"pull_schedule[{i}] needs delta > 0 and r_end > r_start")
+            if prev_end is None and abs(float(z["r_start"]) - float(self.r0)) > 1e-9:
+                errs.append(
+                    f"pull_schedule must start at r0={self.r0} (attach target); "
+                    f"got r_start={z['r_start']}"
+                )
+            if prev_end is not None and abs(float(z["r_start"]) - prev_end) > 1e-9:
+                errs.append(f"pull_schedule[{i}] is not contiguous with zone {i-1}")
+            prev_end = float(z["r_end"])
+        return errs
+
+    def _share_phases_errors(self) -> list[str]:
+        errs = []
+        if not isinstance(self.share_phases, dict):
+            return ["share_phases must be a mapping {phase: {consumer: source}}"]
+        for phase, mapping in self.share_phases.items():
+            if phase not in ("attach", "release"):
+                errs.append(f"share_phases: phase {phase!r} cannot be shared")
+                continue
+            for consumer, source in (mapping or {}).items():
+                for t in (consumer, source):
+                    if t not in TAGS:
+                        errs.append(f"share_phases.{phase}: unknown tag {t!r}")
+        return errs
+
+    def pull_distances(self) -> np.ndarray:
+        """Pull-window D1↔G1 targets (Å): pull_schedule zones if set, else
+        arange(r0, r1 + pull_offset, pull_offset)."""
+        if self.pull_schedule:
+            dists = []
+            for zone in self.pull_schedule:
+                rs = np.round(
+                    np.arange(zone["r_start"], zone["r_end"], zone["delta"]), 6
+                )
+                dists.extend(rs.tolist())
+            return np.array(dists)
+        return np.arange(self.r0, self.r1 + self.pull_offset, self.pull_offset)
+
+    def max_pull_distance(self) -> float:
+        """Largest pull target, used to size the solvent box: r1, or the last
+        pull_schedule target when a schedule is set (r1 is ignored then)."""
+        if self.pull_schedule:
+            return float(self.pull_distances()[-1])
+        return float(self.r1)
+
+    def has_host_conformational(self) -> bool:
+        """THE gate for host conformational restraints and release windows:
+        both exist iff host_fc > 0."""
+        return float(self.host_fc) > 0.0
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
@@ -214,9 +343,19 @@ class Config:
         return 0.004 if self.use_hmr else 0.002
 
 
-def load_config(path: Path = Path("config.yml")) -> Config:
-    """Load a :class:`Config` from a YAML file."""
+INTERNAL_FIELDS = {"config_dir"}
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def load_config(path: Path = Path("config.yml"), validate: bool = True) -> Config:
+    """Load (and by default validate) a :class:`Config` from a YAML file."""
     path = Path(path)
     if not path.exists():
-        raise SystemExit(f"config.yml not found at {path.resolve()}")
-    return Config.from_yaml(path)
+        raise ConfigError(f"config.yml not found at {path.resolve()}")
+    cfg = Config.from_yaml(path)
+    if validate:
+        cfg.validate()
+    return cfg

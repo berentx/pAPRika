@@ -9,18 +9,26 @@ production.{pdb,rst,dcd,log}}. Idempotent — skips if production.pdb exists.
 
 from __future__ import annotations
 
+import io
+import json
 import logging
-import os
 from pathlib import Path
 
+import numpy as np
 import openmm
 import openmm.app as app
 import openmm.unit as unit
 
-from ..common.openmm_run import make_simulation
+from ..common.openmm_run import (
+    atomic_write_text,
+    dcd_frame_count,
+    make_simulation,
+    truncate_dcd,
+)
 from .config import Config
 from .dispatch import run_window_pool
 from .paths import paths
+from .restraints import check_phase_sharing
 
 logger = logging.getLogger("run")
 
@@ -240,21 +248,36 @@ def _unjam(cfg: Config, sim, window_dir: Path) -> None:
 def _window_simulation(
     cfg: Config, window_dir: Path, pdb_name: str, timestep_ps_: float, gpu_index: str
 ) -> app.Simulation:
-    """Simulation for one window: system.xml + barostat (1 bar) + Langevin
-    (1/ps) at cfg.temperature_K, positions from `pdb_name`."""
+    """Simulation for one window: system.xml + barostat (1 bar, periodic
+    systems only) + Langevin (1/ps) at cfg.temperature_K on cfg.platform,
+    positions (and box) from `pdb_name`."""
     temp = float(cfg.temperature_K) * unit.kelvin
     with open(window_dir / "system.xml") as f:
         system = openmm.XmlSerializer.deserialize(f.read())
     coords = app.PDBFile(str(window_dir / pdb_name))
-    system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, temp))
+    if system.usesPeriodicBoundaryConditions():
+        system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, temp))
     integrator = openmm.LangevinMiddleIntegrator(
         temp, 1.0 / unit.picoseconds, timestep_ps_ * unit.picoseconds
     )
     sim = make_simulation(
-        coords.topology, system, integrator, platform="CUDA", device_index=gpu_index
+        coords.topology,
+        system,
+        integrator,
+        platform=cfg.platform,
+        device_index=gpu_index,
     )
     sim.context.setPositions(coords.positions)
     return sim
+
+
+def _write_pdb(sim: app.Simulation, state, path: Path) -> None:
+    """PDB of `state` with the state's CURRENT box in CRYST1 (NPT changes it)."""
+    if sim.system.usesPeriodicBoundaryConditions():
+        sim.topology.setPeriodicBoxVectors(state.getPeriodicBoxVectors())
+    buf = io.StringIO()
+    app.PDBFile.writeFile(sim.topology, state.getPositions(), buf, keepIds=True)
+    atomic_write_text(path, buf.getvalue())
 
 
 def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> None:
@@ -265,9 +288,9 @@ def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> No
 
     _minimize_with_clash_recovery(sim, window_dir)
     _unjam(cfg, sim, window_dir)
-    state = sim.context.getState(getPositions=True)
-    with open(window_dir / "minimized.pdb", "w") as f:
-        app.PDBFile.writeFile(sim.topology, state.getPositions(), f, keepIds=True)
+    _write_pdb(
+        sim, sim.context.getState(getPositions=True), window_dir / "minimized.pdb"
+    )
 
     sim.context.setVelocitiesToTemperature(temp)
     sim.reporters.append(
@@ -281,18 +304,18 @@ def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> No
             temperature=True,
         )
     )
-    # 500 ps at 2 fs — matches the paprika reference's per-window equilibration
-    # (100 ps was too short for the αCD to relax from the shared-equil pose).
-    sim.step(int(round(500.0 / 0.002)))
+    # Default 500 ps at 2 fs — matches the paprika reference's per-window
+    # equilibration (100 ps was too short for the αCD to relax).
+    sim.step(int(round(float(cfg.window_equil_ps) / 0.002)))
 
+    # Unwrapped positions: restraint forces are non-periodic, and the
+    # host–guest distance check must not see molecules split by the box.
     state = sim.context.getState(
-        getPositions=True, getVelocities=True, enforcePeriodicBox=True
+        getPositions=True, getVelocities=True, enforcePeriodicBox=False
     )
-    import numpy as _np
-
     d_post = _host_guest_min_dist(
         cfg,
-        _np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)),
+        np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)),
         sim.topology,
     )
     if d_post < JAM_MIN_DIST_NM:
@@ -301,13 +324,14 @@ def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> No
             f"(host–guest min {d_post * 10:.2f} Å) — refusing to write "
             f"equilibration.rst; production would sample a wall-threaded pose"
         )
-    with open(window_dir / "equilibration.pdb", "w") as f:
-        app.PDBFile.writeFile(sim.topology, state.getPositions(), f, keepIds=True)
-    with open(window_dir / "equilibration.rst", "w") as f:
-        f.write(openmm.XmlSerializer.serialize(state))
+    _write_pdb(sim, state, window_dir / "equilibration.pdb")
+    atomic_write_text(
+        window_dir / "equilibration.rst", openmm.XmlSerializer.serialize(state)
+    )
 
 
 FRAME_PS = 10.0  # DCD frame spacing (ps); the step interval follows the timestep
+CHECKPOINT = "production.chk"  # JSON: {"frames": N, "state": <State XML>}
 
 
 def _report_steps(timestep_ps_: float) -> int:
@@ -317,25 +341,52 @@ def _report_steps(timestep_ps_: float) -> int:
     return int(round(FRAME_PS / timestep_ps_))
 
 
-def _dcd_n_frames(dcd: Path) -> int:
-    """Number of frames already written to `dcd` (0 if absent), read from the
-    header without loading coordinates."""
-    if not dcd.exists():
-        return 0
-    try:
-        from mdtraj.formats import DCDTrajectoryFile
+def _target_frames(ns: float) -> int:
+    return int(round(ns * 1000.0 / FRAME_PS))
 
-        with DCDTrajectoryFile(str(dcd)) as f:
-            return len(f)
-    except Exception:
-        return 0
+
+def _write_checkpoint(window_dir: Path, frames: int, state_xml: str) -> None:
+    atomic_write_text(
+        window_dir / CHECKPOINT, json.dumps({"frames": int(frames), "state": state_xml})
+    )
+
+
+def _resume_point(window_dir: Path) -> tuple[int, str | None]:
+    """(frames, state_xml) to resume production from, or (0, None) for a
+    fresh start.
+
+    Source of truth is production.chk, which records how many DCD frames its
+    state corresponds to. Windows produced before checkpoints existed have
+    only production.rst (written at the end of a completed pass); for those
+    the DCD frame count is the resume point, as before.
+    """
+    chk = window_dir / CHECKPOINT
+    dcd_frames = dcd_frame_count(window_dir / "production.dcd")
+    if chk.exists():
+        data = json.loads(chk.read_text())
+        frames, state_xml = int(data["frames"]), data["state"]
+    elif (window_dir / "production.rst").exists() and dcd_frames > 0:
+        frames, state_xml = dcd_frames, (window_dir / "production.rst").read_text()
+    else:
+        return 0, None
+    if dcd_frames < frames:
+        raise RuntimeError(
+            f"[{window_dir.name}] production.dcd has {dcd_frames} frames but the "
+            f"checkpoint is at frame {frames} — trajectory lost data; refusing "
+            f"to resume (delete production.* to redo this window)"
+        )
+    return frames, state_xml
+
+
+def completed_frames(window_dir: Path) -> int:
+    """Production frames that are safely on disk (checkpointed)."""
+    return _resume_point(window_dir)[0]
 
 
 def _production_complete(window_dir: Path, ns: float) -> bool:
-    """True if production.dcd already holds at least `ns` of trajectory.
-    Used so extension runs (larger --ns) aren't skipped as 'already done'."""
-    done_ns = _dcd_n_frames(window_dir / "production.dcd") * FRAME_PS / 1000.0
-    return done_ns >= ns
+    """True if production already holds at least `ns` of checkpointed
+    trajectory. Used so extension runs (larger --ns) aren't skipped."""
+    return completed_frames(window_dir) >= _target_frames(ns)
 
 
 def _run_production(cfg: Config, window_dir: Path, ns: float, gpu_index: str) -> None:
@@ -344,11 +395,15 @@ def _run_production(cfg: Config, window_dir: Path, ns: float, gpu_index: str) ->
     A handful of pull windows NaN a few ps into production at the HMR 4 fs
     timestep even though minimization and the 2 fs equilibration were clean —
     the restrained guest sits in a tight spot in the host and 4 fs is marginal
-    there. Rerunning that window at 2 fs samples the same thermodynamic state,
-    and `_report_steps` keeps the frame spacing identical so analysis is
-    unaffected. The partial trajectory is discarded so the retry starts from the
-    equilibrated state rather than appending to a diverging run.
+    there. Rerunning at 2 fs samples the same thermodynamic state, and
+    `_report_steps` keeps the frame spacing identical so analysis is
+    unaffected. Only the failed pass is rolled back: the DCD is truncated and
+    the checkpoint restored to where this pass started, so frames from
+    earlier completed passes (e.g. before an extension) are kept.
     """
+    chk = window_dir / CHECKPOINT
+    start_frames, start_state = _resume_point(window_dir)
+    start_chk = chk.read_text() if chk.exists() else None
     try:
         _production_pass(cfg, window_dir, ns, gpu_index, cfg.timestep_ps())
         return
@@ -358,68 +413,71 @@ def _run_production(cfg: Config, window_dir: Path, ns: float, gpu_index: str) ->
         half = cfg.timestep_ps() / 2.0
         logger.warning(
             f"[{window_dir.name}] production diverged at "
-            f"{cfg.timestep_ps() * 1000:.1f} fs ({exc}); discarding the "
-            f"partial trajectory and retrying at {half * 1000:.1f} fs"
+            f"{cfg.timestep_ps() * 1000:.1f} fs ({exc}); rolling back to frame "
+            f"{start_frames} and retrying this pass at {half * 1000:.1f} fs"
         )
 
-    for stale in ("production.dcd", "production.rst", "production.log"):
-        (window_dir / stale).unlink(missing_ok=True)
+    dcd = window_dir / "production.dcd"
+    if start_frames == 0:
+        for stale in ("production.dcd", CHECKPOINT, "production.rst"):
+            (window_dir / stale).unlink(missing_ok=True)
+    else:
+        truncate_dcd(dcd, start_frames)
+        if start_chk is not None:
+            atomic_write_text(chk, start_chk)
+        else:
+            _write_checkpoint(window_dir, start_frames, start_state)
     _production_pass(cfg, window_dir, ns, gpu_index, half)
 
 
 def _production_pass(
     cfg: Config, window_dir: Path, ns: float, gpu_index: str, timestep_ps_: float
 ) -> None:
-    """Run production until the trajectory reaches `ns` total. EXTENDS an
-    existing run rather than redoing it: if production.dcd already holds some
-    frames, resume from production.rst and APPEND the remaining steps. A later
-    `run --ns <larger>` simply continues the same trajectory."""
-    timestep = timestep_ps_ * unit.picoseconds
+    """Run production until the trajectory holds `ns`. EXTENDS an existing run
+    rather than redoing it: resumes from the checkpoint, truncating any DCD
+    frames written after it (an interrupted pass), and appends. A checkpoint
+    (state + frame count) is written every cfg.checkpoint_ps."""
     report_steps = _report_steps(timestep_ps_)
-    target_steps = int(round(ns * unit.nanoseconds / timestep))
+    target = _target_frames(ns)
     dcd = window_dir / "production.dcd"
-    prod_rst = window_dir / "production.rst"
 
-    done_frames = _dcd_n_frames(dcd)
-    # Convert existing frames to steps via their wall time, not via
-    # `report_steps` — an earlier pass may have written them at a different
-    # timestep, and only the frame spacing (FRAME_PS) is invariant.
-    done_steps = int(round(done_frames * FRAME_PS / timestep_ps_))
-    if done_steps >= target_steps:
+    frames, state_xml = _resume_point(window_dir)
+    if frames >= target:
         logger.info(
             f"[{window_dir.name}] production already "
-            f"{done_frames * FRAME_PS / 1000:.1f} ns ≥ target {ns} ns — skipping"
+            f"{frames * FRAME_PS / 1000:.1f} ns ≥ target {ns} ns — skipping"
         )
         return
-    # Resume from the last production state if extending; else start fresh from
-    # the equilibrated state and rewrite the DCD from frame 0. A partial DCD
-    # with no production.rst (the window died mid-run) cannot be extended, so it
-    # is redone in full — subtracting its frames would leave a short trajectory.
-    extending = done_frames > 0 and prod_rst.exists()
-    remaining = target_steps - done_steps if extending else target_steps
 
     sim = _window_simulation(cfg, window_dir, "minimized.pdb", timestep_ps_, gpu_index)
-
-    if extending:
-        with open(prod_rst) as f:
-            sim.context.setState(openmm.XmlSerializer.deserialize(f.read()))
+    if state_xml is not None:
+        if dcd_frame_count(dcd) > frames:
+            logger.warning(
+                f"[{window_dir.name}] truncating production.dcd from "
+                f"{dcd_frame_count(dcd)} to checkpointed {frames} frames"
+            )
+            truncate_dcd(dcd, frames)
+        sim.context.setState(openmm.XmlSerializer.deserialize(state_xml))
         logger.info(
             f"[{window_dir.name}] extending production "
-            f"{done_frames * FRAME_PS / 1000:.1f} → {ns} ns "
-            f"(+{remaining * timestep_ps_ / 1000:.1f} ns)"
+            f"{frames * FRAME_PS / 1000:.2f} → {ns} ns"
         )
     else:
+        # No checkpoint: any DCD on disk is an orphan of a pass that died
+        # before its first checkpoint — start over from equilibration.
+        dcd.unlink(missing_ok=True)
         with open(window_dir / "equilibration.rst") as f:
             sim.context.setState(openmm.XmlSerializer.deserialize(f.read()))
         logger.info(
             f"[{window_dir.name}] production {ns} ns (fresh, "
             f"{timestep_ps_ * 1000:.1f} fs timestep)"
         )
-
-    sim.reporters.append(app.DCDReporter(str(dcd), report_steps, append=extending))
+    # Report schedule is relative to this pass.
+    sim.currentStep = 0
+    sim.reporters.append(app.DCDReporter(str(dcd), report_steps, append=frames > 0))
     sim.reporters.append(
         app.StateDataReporter(
-            open(window_dir / "production.log", "a" if extending else "w"),
+            open(window_dir / "production.log", "a" if frames > 0 else "w"),
             1000,
             step=True,
             kineticEnergy=True,
@@ -430,15 +488,21 @@ def _production_pass(
         )
     )
 
-    sim.step(remaining)
+    chunk_frames = max(1, int(round(float(cfg.checkpoint_ps) / FRAME_PS)))
+    while frames < target:
+        n = min(chunk_frames, target - frames)
+        sim.step(n * report_steps)
+        frames += n
+        # Unwrapped: restraint forces are non-periodic.
+        state = sim.context.getState(
+            getPositions=True, getVelocities=True, enforcePeriodicBox=False
+        )
+        _write_checkpoint(window_dir, frames, openmm.XmlSerializer.serialize(state))
 
-    state = sim.context.getState(
-        getPositions=True, getVelocities=True, enforcePeriodicBox=True
+    atomic_write_text(
+        window_dir / "production.rst", openmm.XmlSerializer.serialize(state)
     )
-    with open(window_dir / "production.pdb", "w") as f:
-        app.PDBFile.writeFile(sim.topology, state.getPositions(), f, keepIds=True)
-    with open(prod_rst, "w") as f:
-        f.write(openmm.XmlSerializer.serialize(state))
+    _write_pdb(sim, state, window_dir / "production.pdb")
 
 
 def _is_shared_window(cfg: Config, tag: str, window: str) -> tuple[bool, str]:
@@ -464,7 +528,7 @@ def _is_shared_window(cfg: Config, tag: str, window: str) -> tuple[bool, str]:
 
 def run_window(cfg: Config, tag: str, window: str, ns: float, gpu_index: str) -> None:
     """Run minimize → equil → production for one (tag, window). Worker entry."""
-    if window.startswith("r") and not (cfg.h1 and cfg.h2 and cfg.h3):
+    if window.startswith("r") and not cfg.has_host_conformational():
         logger.info(
             f"[{tag}/{window}] no host restraints — release contributes 0; skipping"
         )
@@ -492,22 +556,25 @@ def run_window(cfg: Config, tag: str, window: str, ns: float, gpu_index: str) ->
 def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float):
     P = paths(cfg)
     jobs = []
+    matched = set()
     for tag in tags:
         T = P.tag(tag)
         if not T.windows_dir.exists():
-            logger.warning(f"[{tag}] no windows directory; skipping")
-            continue
+            raise RuntimeError(f"[{tag}] no windows directory — run init first")
         for d in sorted(T.windows_dir.iterdir()):
             if not d.is_dir():
                 continue
             w = d.name
             if window_filter != "all" and w != window_filter:
                 continue
+            matched.add(w)
             if not (d / "system.xml").exists():
+                if window_filter != "all":
+                    raise RuntimeError(f"[{tag}/{w}] system.xml missing — run init")
                 continue
             if _production_complete(d, ns):
                 continue
-            if w.startswith("r") and not (cfg.h1 and cfg.h2 and cfg.h3):
+            if w.startswith("r") and not cfg.has_host_conformational():
                 logger.info(
                     f"[{tag}/{w}] no host restraints — release contributes 0; "
                     f"not dispatching"
@@ -520,11 +587,16 @@ def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float)
                 )
                 continue
             jobs.append((tag, w, ns))
+    if window_filter != "all" and window_filter not in matched:
+        raise RuntimeError(f"window {window_filter!r} not found in tags {tags}")
     return jobs
 
 
 def stage_run(cfg: Config, args) -> None:
+    """Dispatch every unfinished (tag, window); raises JobsFailed if any
+    window fails."""
     P = paths(cfg)
+    check_phase_sharing(cfg, P, args.tags)
     jobs = _enumerate_jobs(cfg, args.tags, args.window, args.ns)
     if not jobs:
         logger.info(

@@ -34,6 +34,7 @@ from paprika.io import load_restraints
 
 from .config import Config
 from .paths import paths
+from .restraints import check_phase_sharing
 
 logger = logging.getLogger("analysis")
 
@@ -50,19 +51,32 @@ def _strip_units(x):
     return x
 
 
-def _phase_lambdas(restraints, phase: str) -> list[float]:
-    """Return the per-window λ values for a phase, taken from the FIRST
-    DAT_restraint that has data in this phase (typically a guest restraint).
+def _varies(values) -> bool:
+    return values is not None and len(values) > 1 and max(values) - min(values) > 1e-12
 
-    For attach/release: λ is the fraction (0..1).
-    For pull:           λ is the pull-target distance in Å.
+
+def _phase_lambdas(restraints, phase: str) -> list[float]:
+    """Per-window λ values for a phase.
+
+    attach/release: λ = force constant / its maximum, taken from the first
+                    restraint whose force constant changes in this phase
+                    (i.e. the fraction of the full force applied).
+    pull:           the pull-target distance (Å) of the first restraint whose
+                    target changes.
     """
+    key = "targets" if phase == "pull" else "force_constants"
     for r in restraints:
-        targets = r.phase.get(phase, {}).get("targets", None)
-        if targets is None or len(targets) == 0:
+        vals = r.phase.get(phase, {}).get(key, None)
+        if vals is None or len(vals) == 0:
             continue
-        return [_strip_units(t) for t in np.asarray(targets)]
-    raise RuntimeError(f"no restraint has phase={phase} targets")
+        vals = [float(_strip_units(v)) for v in vals]
+        if not _varies(vals):
+            continue
+        if phase == "pull":
+            return vals
+        top = max(abs(v) for v in vals)
+        return [v / top for v in vals]
+    raise RuntimeError(f"no restraint changes its {key} in phase={phase}")
 
 
 def _phase_breakdown(results_phase_method, lambdas: list[float]) -> dict:
@@ -255,9 +269,9 @@ def _compute_per_tag(cfg: Config, tag: str, method: str = "ti-block") -> dict:
     fe.fractions = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
     fe.methods = [method]
     fe.ti_matrix = "diagonal"
-    fe.bootcycles = 1000
+    fe.boot_cycles = 1000
     fe.compute_roi = True
-    fe.compute_free_energy()
+    fe.compute_free_energy(seed=int(cfg.analysis_seed))
     # Reference-state work (release-side correction). Pattern: 3 active
     # guest restraints + 3 None placeholders (matches apr/analysis.py).
     fe.compute_ref_state_work([guest[0], guest[1], None, None, guest[2], None])
@@ -506,6 +520,7 @@ def _flag_suspicious_tags(
 def _orientation_averaged(
     per_tag: dict[str, dict],
     temperature_K: float,
+    seed: int = 42,
     n_mc: int = 10000,
     flagged: dict[str, str] | None = None,
 ) -> dict:
@@ -553,7 +568,7 @@ def _orientation_averaged(
     if len(kept) == 0:
         return empty
 
-    rng = np.random.default_rng(seed=42)
+    rng = np.random.default_rng(seed=seed)
     samples = rng.normal(loc=fes[None, :], scale=sems[None, :], size=(n_mc, len(kept)))
 
     # Numerically stable: shift by per-draw global max before summing
@@ -696,7 +711,9 @@ def _order_tags_sources_first(cfg: Config, tags: list[str]) -> list[str]:
 def stage_analysis(cfg: Config, args) -> None:
     P = paths(cfg)
     per_tag: dict[str, dict] = {}
+    check_phase_sharing(cfg, P, args.tags)
     args.tags = _order_tags_sources_first(cfg, args.tags)
+    failed: dict[str, str] = {}
     for tag in args.tags:
         try:
             data = _compute_per_tag(cfg, tag)
@@ -721,7 +738,16 @@ def stage_analysis(cfg: Config, args) -> None:
             _save_plots(tag, data, T.base)
             _print_top_roi_windows(tag, data)
         except Exception as e:
-            logger.error(f"[{tag}] analysis failed: {e}")
+            logger.exception(f"[{tag}] analysis failed: {e}")
+            failed[tag] = f"{type(e).__name__}: {e}"
+    if failed:
+        # Never average the survivors: a missing orientation silently changes
+        # the Boltzmann-combined ΔG.
+        raise RuntimeError(
+            "analysis failed for tag(s) "
+            + ", ".join(f"{t} ({m})" for t, m in failed.items())
+            + "; no combined result written"
+        )
 
     # Apply phase-sharing before flagging — consumer's flag should reflect
     # the post-shared numbers (e.g., shared release won't be tag-dependent
@@ -748,7 +774,9 @@ def stage_analysis(cfg: Config, args) -> None:
 
     combined = None
     if len(per_tag) >= 2:
-        combined = _orientation_averaged(per_tag, cfg.temperature_K, flagged=excluded)
+        combined = _orientation_averaged(
+            per_tag, cfg.temperature_K, seed=int(cfg.analysis_seed), flagged=excluded
+        )
 
     out_json = P.root / "analysis.json"
     out_json.write_text(
@@ -775,6 +803,6 @@ def stage_analysis(cfg: Config, args) -> None:
 
     print()
     print(out_txt.read_text())
-    print(f"Per-tag plots:  <tag>/{{pmf,convergence,roi}}.png")
-    print(f"Per-tag breakdown JSON: <tag>/breakdown.json")
+    print("Per-tag plots:  <tag>/{pmf,convergence,roi}.png")
+    print("Per-tag breakdown JSON: <tag>/breakdown.json")
     print(f"Top-level summary: {out_json}, {out_txt}")

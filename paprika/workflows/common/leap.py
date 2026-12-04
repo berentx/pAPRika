@@ -7,6 +7,7 @@ plus optional hydrogen mass repartitioning of the solvated topology.
 from __future__ import annotations
 
 import logging
+import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -108,8 +109,8 @@ def _solvate_lines(inp, model_pdb, pad, n_ions, save_prefix, save_pdb):
 
 def ion_pairs_for(n_waters: int, ion_conc_m: float) -> int:
     """Number of Na+/Cl- pairs for `ion_conc_m` molar salt in `n_waters` waters
-    (55.5 M water), at least 1."""
-    return max(1, int(ion_conc_m / 55.5 * n_waters))
+    (55.5 M water), rounded to nearest, at least 1."""
+    return max(1, int(round(ion_conc_m / 55.5 * n_waters)))
 
 
 def solvate(
@@ -131,6 +132,10 @@ def solvate(
     savepdb writes pre-translation coordinates while saveamberparm writes the
     box-centred ones. With `use_hmr`, hydrogen masses are repartitioned to
     3.024 amu (4 fs timestep).
+
+    Outputs are written under temporary names and renamed into place only
+    after HMR, prmtop last, so an existing solvated.prmtop always means
+    "solvated and (if requested) repartitioned".
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     sol_top = out_dir / "solvated.prmtop"
@@ -154,20 +159,27 @@ def solvate(
     )
 
     # Pass 2 — single tleap shot: solvate + ions + save (preserves CRYST1).
+    tmp = "solvated_tmp"
+    tmp_top, tmp_rst, tmp_pdb = (
+        out_dir / f"{tmp}.{e}" for e in ("prmtop", "rst7", "pdb")
+    )
     run_tleap(
-        _solvate_lines(inp, model_pdb, pad, n_ions, "solvated", save_pdb=True),
+        _solvate_lines(inp, model_pdb, pad, n_ions, tmp, save_pdb=True),
         out_dir,
         f"{script_prefix}2.tleap.in",
-        sol_top,
+        tmp_top,
     )
     for f in ("pass1.prmtop", "pass1.rst7", "pass1.pdb"):
         (out_dir / f).unlink(missing_ok=True)
 
-    p = pmd.load_file(str(sol_top), str(sol_rst))
-    p.save(str(sol_pdb), overwrite=True)
+    p = pmd.load_file(str(tmp_top), str(tmp_rst))
+    p.save(str(tmp_pdb), overwrite=True)
 
     if use_hmr:
-        repartition_hydrogen_mass(sol_top)
+        repartition_hydrogen_mass(tmp_top)
+    os.replace(tmp_rst, sol_rst)
+    os.replace(tmp_pdb, sol_pdb)
+    os.replace(tmp_top, sol_top)
     return sol_top
 
 

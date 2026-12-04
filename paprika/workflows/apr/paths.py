@@ -93,7 +93,7 @@ def paths(cfg: Config, root: Optional[Path] = None) -> Paths:
         root=root,
         data_dir=DATA_DIR,
         config_yml=root / "config.yml",
-        complex_pdb=root / cfg.complex,
+        complex_pdb=cfg.input_path(cfg.complex),
         host_par_dir=root / "host",
         guest_par_dir=root / "guest",
     )

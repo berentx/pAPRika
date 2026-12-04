@@ -6,9 +6,11 @@ Run as ``python -m paprika.workflows.apr.cli <subcommand>`` (or through the
 
 import argparse
 import logging
+import sys
 from pathlib import Path
 
-from .config import TAGS, Config, load_config
+from .config import TAGS, Config, ConfigError, load_config
+from .dispatch import JobsFailed
 
 logger = logging.getLogger("apr")
 
@@ -131,6 +133,18 @@ def main(argv=None):
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
+    try:
+        _dispatch_command(args)
+    except (ConfigError, JobsFailed) as e:
+        logger.error(str(e))
+        return 1
+    except Exception as e:  # keep the traceback, but exit non-zero
+        logger.exception(f"{args.cmd} failed: {e}")
+        return 1
+    return 0
+
+
+def _dispatch_command(args) -> None:
     cfg = load_config(Path(args.config))
 
     # Apply CLI overrides
@@ -156,4 +170,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

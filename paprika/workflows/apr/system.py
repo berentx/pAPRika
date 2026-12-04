@@ -21,7 +21,6 @@ import openmm.app as app
 import openmm.unit as unit
 
 from paprika.io import load_restraints
-from paprika.restraints.amber import amber_restraint_line
 from paprika.restraints.openmm import apply_dat_restraint, apply_positional_restraints
 from paprika.restraints.restraints import create_window_list
 from paprika.restraints.utils import parse_window
@@ -33,17 +32,31 @@ from .restraints import setup_guest_wall_restraints
 logger = logging.getLogger("system")
 
 
-def _write_disang(window_dir: Path, window: str, all_restraints) -> None:
-    """Write AMBER NMR disang.rest for diagnostics + sander compatibility."""
-    out = window_dir / "disang.rest"
-    with open(out, "w") as f:
-        for r in all_restraints:
-            line = amber_restraint_line(r, window)
-            if line is not None:
-                f.write(line)
+def _sync_pdb_box(pdb_path: Path, box_vectors) -> None:
+    """Rewrite the CRYST1 record of `pdb_path` to the given (rectangular)
+    box so readers that take the box from the PDB (app.Simulation does)
+    see the same box as the rst7."""
+    a, b, c = (box_vectors[i][i].value_in_unit(unit.angstrom) for i in range(3))
+    cryst = (
+        f"CRYST1{a:9.3f}{b:9.3f}{c:9.3f}{90.0:7.2f}{90.0:7.2f}{90.0:7.2f} "
+        f"{'P 1':<11}{1:>4}\n"
+    )
+    lines = pdb_path.read_text().splitlines(keepends=True)
+    out, done = [], False
+    for line in lines:
+        if line.startswith("CRYST1"):
+            if not done:
+                out.append(cryst)
+                done = True
+            continue
+        out.append(line)
+    if not done:
+        out.insert(0, cryst)
+    pdb_path.write_text("".join(out))
 
 
-def _build_window_system(
+def build_window_system(
+    cfg: Config,
     prmtop_path: Path,
     pdb_path: Path,
     all_restraints,
@@ -54,7 +67,12 @@ def _build_window_system(
     window: str,
     out_xml: Path,
 ) -> None:
-    """Build & serialize a single (window) system.xml."""
+    """Build & serialize a single (window) system.xml.
+
+    The system's default periodic box is set from the window's rst7 (the
+    equilibrated / per-window box), not the prmtop's pre-equilibration box,
+    and the window PDB's CRYST1 is synced to it.
+    """
     prmtop = app.AmberPrmtopFile(str(prmtop_path))
     inpcrd = app.AmberInpcrdFile(str(pdb_path.with_suffix(".rst7")))
 
@@ -64,6 +82,10 @@ def _build_window_system(
         constraints=app.HBonds,
         rigidWater=True,
     )
+    if inpcrd.boxVectors is None:
+        raise RuntimeError(f"{pdb_path.with_suffix('.rst7')} has no box")
+    system.setDefaultPeriodicBoxVectors(*inpcrd.boxVectors)
+    _sync_pdb_box(pdb_path, inpcrd.boxVectors)
 
     # Dummy positional restraints
     apply_positional_restraints(str(pdb_path), system, force_group=15)
@@ -143,7 +165,7 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
 
     n_built = 0
     for w in window_list:
-        if w.startswith("r") and not (cfg.h1 and cfg.h2 and cfg.h3):
+        if w.startswith("r") and not cfg.has_host_conformational():
             logger.info(
                 f"[{tag}] skipping system.xml for {w} "
                 f"(no host restraints — release contributes 0)"
@@ -159,15 +181,13 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
             raise RuntimeError(
                 f"[{tag}] window {w}: no system.pdb (window " f"seeding missing?)"
             )
-        # disang.rest carries wall too (only matters for attach windows).
-        all_for_disang = all_restraints + (wall_restraints if w.startswith("a") else [])
-        _write_disang(d, w, all_for_disang)
         # Pull windows (and release windows that reuse the last pull box) are
         # translation-seeded and solvated in their OWN box → use the
         # per-window topology. Attach windows reuse the shared bound box.
         win_top = d / "solvated.prmtop"
         window_top = win_top if win_top.exists() else active_top
-        _build_window_system(
+        build_window_system(
+            cfg,
             window_top,
             pdb,
             all_restraints,
