@@ -135,6 +135,16 @@ def test_orphan_dcd_without_checkpoint_restarts(window, cfg):
     assert dcd_frame_count(window / "production.dcd") == 3
 
 
+def test_complete_legacy_dcd_without_state_is_kept(window, cfg):
+    run._run_production(cfg, window, 0.03, None)
+    (window / run.CHECKPOINT).unlink()
+    (window / "production.rst").unlink()
+    before = (window / "production.dcd").read_bytes()
+    assert run._production_complete(window, 0.03)
+    run._run_production(cfg, window, 0.03, None)
+    assert (window / "production.dcd").read_bytes() == before
+
+
 def test_unreadable_dcd_raises(window, cfg):
     (window / "production.dcd").write_bytes(b"garbage" * 100)
     (window / "production.rst").write_text("x")

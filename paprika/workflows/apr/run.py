@@ -392,10 +392,23 @@ def completed_frames(window_dir: Path) -> int:
     return _resume_point(window_dir)[0]
 
 
+def _legacy_stateless_frames(window_dir: Path) -> int:
+    """Frames of a DCD with neither checkpoint nor production.rst. The old
+    runner treated such a window as done once the DCD reached the target, so
+    a complete one must not be deleted; it just cannot be extended."""
+    if (window_dir / CHECKPOINT).exists() or (window_dir / "production.rst").exists():
+        return 0
+    return dcd_frame_count(window_dir / "production.dcd")
+
+
 def _production_complete(window_dir: Path, ns: float) -> bool:
     """True if production already holds at least `ns` of checkpointed
     trajectory. Used so extension runs (larger --ns) aren't skipped."""
-    return completed_frames(window_dir) >= _target_frames(ns)
+    target = _target_frames(ns)
+    return (
+        completed_frames(window_dir) >= target
+        or _legacy_stateless_frames(window_dir) >= target
+    )
 
 
 def _run_production(cfg: Config, window_dir: Path, ns: float, gpu_index: str) -> None:
@@ -451,6 +464,12 @@ def _production_pass(
     dcd = window_dir / "production.dcd"
 
     frames, state_xml = _resume_point(window_dir)
+    if state_xml is None and _legacy_stateless_frames(window_dir) >= target:
+        logger.info(
+            f"[{window_dir.name}] production.dcd already holds ≥ {ns} ns "
+            f"(no restart state; cannot be extended) — skipping"
+        )
+        return
     if frames >= target:
         logger.info(
             f"[{window_dir.name}] production already "
