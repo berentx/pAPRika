@@ -29,7 +29,8 @@ from rdkit import Chem
 
 from paprika.io import save_restraints
 
-from .build import get_tag_anchors
+from ..common.param import GLUCOPYRANOSE
+from .build import get_tag_anchors, solvate_window, target_box
 from .config import Config
 from .paths import paths
 from .restraints import (
@@ -37,11 +38,8 @@ from .restraints import (
     setup_host_conformational_restraints,
     setup_static_restraints,
 )
-from .solvate import solvate_model, target_box
 
 logger = logging.getLogger("windows")
-
-GLUCOPYRANOSE = "O1C(O)CCCC1"
 
 
 def _pull_distances_and_ks(cfg: Config) -> tuple[np.ndarray, np.ndarray]:
@@ -244,7 +242,7 @@ def _seed_pull_windows_by_translation(cfg: Config, tag: str, masks: dict) -> Non
     ]
 
     # Constant box for ALL windows (charged-guest finite-size offsets must
-    # cancel in the TI integral — see solvate_model docstring).
+    # cancel in the TI integral — see build.solvate_window docstring).
     box = target_box(cfg)
     logger.info(
         f"[{tag}] constant per-window box = "
@@ -269,7 +267,7 @@ def _seed_pull_windows_by_translation(cfg: Config, tag: str, masks: dict) -> Non
         model_pdb = out_dir / "apr.pdb"
         win.save(str(model_pdb), overwrite=True)
 
-        solvate_model(cfg, T.complex_dir, model_pdb, out_dir, box=box)
+        solvate_window(cfg, T.complex_dir, model_pdb, out_dir, box=box)
         shutil.copy(out_dir / "solvated.pdb", out_dir / "system.pdb")
         shutil.copy(out_dir / "solvated.rst7", out_dir / "system.rst7")
         logger.info(

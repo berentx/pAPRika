@@ -47,10 +47,9 @@ def _entry_init(
 
     # Imports defer until in the spawned process to avoid CUDA context issues
     # in the parent.
-    from .build import stage_build
+    from .build import stage_build, stage_solvate
     from .equil import stage_equil
     from .paths import paths
-    from .solvate import stage_solvate
     from .system import stage_build_systems
     from .windows import stage_windows
 

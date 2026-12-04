@@ -15,15 +15,14 @@ Flow:
 from __future__ import annotations
 
 import logging
-import shutil
-import subprocess
-import textwrap
 from pathlib import Path
 
+import numpy as np
 import parmed as pmd
 
 from paprika.build import align, dummy
 
+from ..common.leap import LeapInputs, build_vacuum, solvate
 from .config import TAGS, Config
 from .paths import paths
 
@@ -73,60 +72,26 @@ def signed_d0(cfg: Config, tag: str) -> float:
 
 # ── tleap builds ─────────────────────────────────────────────────────────────
 
-_TLEAP_HEADER = """\
-source leaprc.{gaff}
-source leaprc.lipid21
-set default PBRadii mbondi2
-"""
 
-
-def _tleap_build_vac(
-    cfg: Config,
-    matched_pdb: Path,
-    host_mol2: Path,
-    host_frcmod: Path,
-    guest_mol2: Path,
-    guest_frcmod: Path,
-    out_dir: Path,
-    with_dummy: bool = False,
-) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    prefix = "apr" if with_dummy else "vac"
-    lines = [_TLEAP_HEADER.format(gaff=cfg.gaff)]
-    # Custom atom types / extra parameter sets must load before the templates.
-    lines += list(getattr(cfg, "extra_leap_lines", None) or [])
-    lines += [
-        f"loadamberparams {host_frcmod.resolve()}",
-        f"{cfg.host_resname} = loadmol2 {host_mol2.resolve()}",
-        f"loadamberparams {guest_frcmod.resolve()}",
-        f"{cfg.guest_resname} = loadmol2 {guest_mol2.resolve()}",
-    ]
-    if with_dummy:
-        lines += [
-            f'loadamberparams {(out_dir / "dummy.frcmod").resolve()}',
-            f'DM1 = loadmol2 {(out_dir / "dm1.mol2").resolve()}',
-            f'DM2 = loadmol2 {(out_dir / "dm2.mol2").resolve()}',
-            f'DM3 = loadmol2 {(out_dir / "dm3.mol2").resolve()}',
-        ]
-    lines += [
-        f"model = loadpdb {matched_pdb.resolve()}",
-        "check model",
-        f"savepdb model {prefix}.pdb",
-        f"saveamberparm model {prefix}.prmtop {prefix}.rst7",
-        "quit",
-    ]
-    inp = out_dir / f"{prefix}.tleap.in"
-    inp.write_text("\n".join(lines) + "\n")
-    res = subprocess.run(
-        ["tleap", "-f", inp.name],
-        cwd=str(out_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
+def leap_inputs(cfg: Config, P, dummy_dir: Path | None = None) -> LeapInputs:
+    """tleap inputs for this project's host/guest templates (+ dummies)."""
+    return LeapInputs(
+        gaff=cfg.gaff,
+        templates=[
+            (
+                cfg.host_resname,
+                P.host_par_dir / "host.mol2",
+                P.host_par_dir / "host.frcmod",
+            ),
+            (
+                cfg.guest_resname,
+                P.guest_par_dir / "guest.mol2",
+                P.guest_par_dir / "guest.frcmod",
+            ),
+        ],
+        dummy_dir=dummy_dir,
+        extra_lines=list(cfg.extra_leap_lines or []),
     )
-    if not (out_dir / f"{prefix}.prmtop").exists():
-        print(res.stdout[-3000:])
-        raise RuntimeError(f"tleap failed to build {prefix}.prmtop in {out_dir}")
 
 
 # ── Geometry transforms ──────────────────────────────────────────────────────
@@ -271,15 +236,11 @@ def stage_build(cfg: Config, tag: str, params: dict) -> None:
     # 1) raw vacuum complex
     vac_top = T.complex_dir / "vac.prmtop"
     if not vac_top.exists():
-        _tleap_build_vac(
-            cfg,
+        build_vacuum(
+            leap_inputs(cfg, P),
             params["complex_matched"],
-            params["host_mol2"],
-            params["host_frcmod"],
-            params["guest_mol2"],
-            params["guest_frcmod"],
             T.complex_dir,
-            with_dummy=False,
+            prefix="vac",
         )
 
     # 2) z-align in canonical orientation (g1→origin, g2 along +z) then
@@ -336,14 +297,168 @@ def stage_build(cfg: Config, tag: str, params: dict) -> None:
     dummy.write_dummy_mol2(residue_name="DM3", filepath=str(T.complex_dir / "dm3.mol2"))
 
     # 6) rebuild via tleap (so the prmtop has dummies registered)
-    _tleap_build_vac(
-        cfg,
+    build_vacuum(
+        leap_inputs(cfg, P, dummy_dir=T.complex_dir),
         aligned_pdb,
-        params["host_mol2"],
-        params["host_frcmod"],
-        params["guest_mol2"],
-        params["guest_frcmod"],
         T.complex_dir,
-        with_dummy=True,
+        prefix="apr",
     )
     logger.info(f"[{tag}] vac complex with dummies built: {T.vac_top}")
+
+
+# ── Solvation ────────────────────────────────────────────────────────────────
+#
+# Box-sizing formula (host & guest extents from the bound state, dummies
+# non-interacting and ignored; max_R = cfg.r1):
+#
+#     box_z  = host_z_extent + guest_z_extent + max_R + margin
+#     box_xy = max(host_xy_extent, guest_xy_extent) + margin
+#
+# tleap clearance per axis = (box_dim - bound_state_solute_dim) / 2.
+
+
+def _heavy_extent(
+    structure: pmd.Structure, resnames: tuple[str, ...]
+) -> tuple[float, float, float]:
+    """Return the (x, y, z) extent of heavy atoms whose residue is in
+    `resnames`. Used for sizing — dummies excluded."""
+    coords = []
+    for atom in structure.atoms:
+        if atom.residue.name in resnames and atom.atomic_number > 1:
+            coords.append([atom.xx, atom.xy, atom.xz])
+    if not coords:
+        return 0.0, 0.0, 0.0
+    arr = np.asarray(coords)
+    span = arr.max(0) - arr.min(0)
+    return float(span[0]), float(span[1]), float(span[2])
+
+
+def _compute_clearances(cfg: Config) -> tuple[float, float, float, dict]:
+    """Compute per-axis tleap clearances. Returns (pad_x, pad_y, pad_z, info)."""
+    P = paths(cfg)
+    # Use the uu/up vacuum complex as the geometric reference: extents are
+    # invariant under flip_guest + d0 sign, so any tag works.
+    ref_top = P.tag("uu").vac_top
+    ref_rst = P.tag("uu").vac_rst7
+    if not (ref_top.exists() and ref_rst.exists()):
+        # Fall back to whatever tag exists.
+        for tag in ("ud", "du", "dd"):
+            if P.tag(tag).vac_top.exists():
+                ref_top = P.tag(tag).vac_top
+                ref_rst = P.tag(tag).vac_rst7
+                break
+        else:
+            raise RuntimeError("no vacuum complex found; run build first")
+
+    s = pmd.load_file(str(ref_top), str(ref_rst), structure=True)
+    host_x, host_y, host_z = _heavy_extent(s, (cfg.host_resname,))
+    guest_x, guest_y, guest_z = _heavy_extent(s, (cfg.guest_resname,))
+    bound_x, bound_y, bound_z = _heavy_extent(s, (cfg.host_resname, cfg.guest_resname))
+
+    max_R = float(cfg.r1)
+    margin = float(cfg.margin_ang)
+    target_xy = max(host_x, host_y, guest_x, guest_y) + margin
+    target_z = host_z + guest_z + max_R + margin
+
+    pad_x = max(0.5, (target_xy - bound_x) / 2.0)
+    pad_y = max(0.5, (target_xy - bound_y) / 2.0)
+    pad_z = max(0.5, (target_z - bound_z) / 2.0)
+
+    info = {
+        "host_extent": (host_x, host_y, host_z),
+        "guest_extent": (guest_x, guest_y, guest_z),
+        "bound_extent": (bound_x, bound_y, bound_z),
+        "target_box": (target_xy, target_xy, target_z),
+        "max_R": max_R,
+        "margin": margin,
+    }
+    return pad_x, pad_y, pad_z, info
+
+
+def target_box(cfg: Config) -> tuple[float, float, float]:
+    """The (x, y, z) box dimensions used for ALL windows — sized once for the
+    bound solute + full pull span (max_R) + margin, exactly as the shared
+    stage_solvate box. Reused per-window so every window has an IDENTICAL box."""
+    return _compute_clearances(cfg)[3]["target_box"]
+
+
+def solvate_window(
+    cfg: Config,
+    complex_dir: Path,
+    model_pdb: Path,
+    out_dir: Path,
+    box: tuple[float, float, float] | None = None,
+) -> Path:
+    """Solvate a single (already-positioned) host+guest+dummy `model_pdb` into
+    a box of fixed dimensions `box` under `out_dir`. Produces
+    out_dir/solvated.{prmtop,rst7,pdb}. Returns the prmtop.
+
+    CONSTANT-BOX requirement: every pull window (and the shared attach box)
+    must use the SAME box dimensions. The guest is a charged solute (e.g.
+    butyrate carboxylate, −1), so the periodic-box finite-size correction to
+    the electrostatic free energy is box-size dependent; if the box varied
+    window-to-window that offset would NOT cancel in the TI integral and would
+    bias ΔG (this caused the a-but ud overbind vs the reference). We therefore
+    size every window to `box` (default: target_box()) by computing the
+    per-window solvateBox clearance so the final box == box for each window's
+    (translated) solute. Mirrors the validated paprika_apr protocol, which
+    reuses one box for all windows."""
+    sol_top = out_dir / "solvated.prmtop"
+    sol_rst = out_dir / "solvated.rst7"
+    if sol_top.exists() and sol_rst.exists():
+        return sol_top
+
+    if box is None:
+        box = target_box(cfg)
+    # Per-window clearance so box_dim == solute_extent + 2*clearance == box.
+    s = pmd.load_file(str(model_pdb), structure=True)
+    ex, ey, ez = _heavy_extent(s, (cfg.host_resname, cfg.guest_resname))
+    pad = (
+        max(0.5, (box[0] - ex) / 2.0),
+        max(0.5, (box[1] - ey) / 2.0),
+        max(0.5, (box[2] - ez) / 2.0),
+    )
+    return solvate(
+        leap_inputs(cfg, paths(cfg), dummy_dir=complex_dir),
+        model_pdb,
+        out_dir,
+        pad,
+        ion_conc_m=cfg.ion_conc_m,
+        use_hmr=cfg.use_hmr,
+        script_prefix="win_solvate",
+        label=f"[{out_dir.name}] ",
+    )
+
+
+def stage_solvate(cfg: Config, tag: str) -> None:
+    """Solvate the per-tag bound complex (shared box used by attach windows)."""
+    P = paths(cfg)
+    T = P.tag(tag)
+    if T.solvated_top.exists():
+        logger.info(f"[{tag}] solvated.prmtop exists, skipping")
+        return
+    if not T.vac_top.exists():
+        raise RuntimeError(f"[{tag}] vacuum complex missing; run build first")
+
+    pad_x, pad_y, pad_z, info = _compute_clearances(cfg)
+    pad = (pad_x, pad_y, pad_z)
+    logger.info(
+        f"[{tag}] solvate: host={info['host_extent']}, "
+        f"guest={info['guest_extent']}, max_R={info['max_R']}, "
+        f"margin={info['margin']}"
+    )
+    logger.info(
+        f"[{tag}] target box ≈ {info['target_box']}; "
+        f"clearance = ({pad[0]:.2f}, {pad[1]:.2f}, {pad[2]:.2f}) Å"
+    )
+    solvate(
+        leap_inputs(cfg, P, dummy_dir=T.complex_dir),
+        T.complex_dir / "apr.pdb",
+        T.complex_dir,
+        pad,
+        ion_conc_m=cfg.ion_conc_m,
+        use_hmr=cfg.use_hmr,
+        script_prefix="solvate",
+        label=f"[{tag}] ",
+    )
+    logger.info(f"[{tag}] solvated (use_hmr={cfg.use_hmr}) → {T.solvated_top}")

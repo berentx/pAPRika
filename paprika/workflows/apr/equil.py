@@ -22,6 +22,7 @@ import parmed as pmd
 
 from paprika.restraints.openmm import apply_positional_restraints
 
+from ..common.openmm_run import make_simulation
 from .config import Config
 from .paths import paths
 
@@ -98,13 +99,8 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     integrator = openmm.LangevinMiddleIntegrator(
         temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
     )
-    platform = openmm.Platform.getPlatformByName("CUDA")
-    sim = app.Simulation(
-        prmtop.topology,
-        system,
-        integrator,
-        platform,
-        {"CudaDeviceIndex": str(gpu_index), "CudaPrecision": "mixed"},
+    sim = make_simulation(
+        prmtop.topology, system, integrator, platform="CUDA", device_index=gpu_index
     )
     sim.context.setPositions(inpcrd.positions)
     if inpcrd.boxVectors is not None:

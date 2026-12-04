@@ -17,6 +17,7 @@ import openmm
 import openmm.app as app
 import openmm.unit as unit
 
+from ..common.openmm_run import make_simulation
 from .config import Config
 from .dispatch import run_window_pool
 from .paths import paths
@@ -236,28 +237,31 @@ def _unjam(cfg: Config, sim, window_dir: Path) -> None:
     )
 
 
+def _window_simulation(
+    cfg: Config, window_dir: Path, pdb_name: str, timestep_ps_: float, gpu_index: str
+) -> app.Simulation:
+    """Simulation for one window: system.xml + barostat (1 bar) + Langevin
+    (1/ps) at cfg.temperature_K, positions from `pdb_name`."""
+    temp = float(cfg.temperature_K) * unit.kelvin
+    with open(window_dir / "system.xml") as f:
+        system = openmm.XmlSerializer.deserialize(f.read())
+    coords = app.PDBFile(str(window_dir / pdb_name))
+    system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, temp))
+    integrator = openmm.LangevinMiddleIntegrator(
+        temp, 1.0 / unit.picoseconds, timestep_ps_ * unit.picoseconds
+    )
+    sim = make_simulation(
+        coords.topology, system, integrator, platform="CUDA", device_index=gpu_index
+    )
+    sim.context.setPositions(coords.positions)
+    return sim
+
+
 def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> None:
     if (window_dir / "equilibration.rst").exists():
         return
     temp = float(cfg.temperature_K) * unit.kelvin
-
-    with open(window_dir / "system.xml") as f:
-        system = openmm.XmlSerializer.deserialize(f.read())
-    coords = app.PDBFile(str(window_dir / "system.pdb"))
-    system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, temp))
-
-    integrator = openmm.LangevinMiddleIntegrator(
-        temp, 1.0 / unit.picoseconds, 2.0 * unit.femtoseconds
-    )
-    platform = openmm.Platform.getPlatformByName("CUDA")
-    sim = app.Simulation(
-        coords.topology,
-        system,
-        integrator,
-        platform,
-        {"CudaDeviceIndex": str(gpu_index), "CudaPrecision": "mixed"},
-    )
-    sim.context.setPositions(coords.positions)
+    sim = _window_simulation(cfg, window_dir, "system.pdb", 0.002, gpu_index)
 
     _minimize_with_clash_recovery(sim, window_dir)
     _unjam(cfg, sim, window_dir)
@@ -394,22 +398,7 @@ def _production_pass(
     extending = done_frames > 0 and prod_rst.exists()
     remaining = target_steps - done_steps if extending else target_steps
 
-    temp = float(cfg.temperature_K) * unit.kelvin
-    with open(window_dir / "system.xml") as f:
-        system = openmm.XmlSerializer.deserialize(f.read())
-    coords = app.PDBFile(str(window_dir / "minimized.pdb"))
-    system.addForce(openmm.MonteCarloBarostat(1.0 * unit.bar, temp))
-
-    integrator = openmm.LangevinMiddleIntegrator(temp, 1.0 / unit.picoseconds, timestep)
-    platform = openmm.Platform.getPlatformByName("CUDA")
-    sim = app.Simulation(
-        coords.topology,
-        system,
-        integrator,
-        platform,
-        {"CudaDeviceIndex": str(gpu_index), "CudaPrecision": "mixed"},
-    )
-    sim.context.setPositions(coords.positions)
+    sim = _window_simulation(cfg, window_dir, "minimized.pdb", timestep_ps_, gpu_index)
 
     if extending:
         with open(prod_rst) as f:

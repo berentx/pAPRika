@@ -8,11 +8,11 @@ mol2 file.  The result is written into config.yml by the project-layer
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import numpy as np
-from rdkit import Chem
+
+from ..common.atom_names import mol2_atoms, mol_from_mol2
 
 
 def detect_guest_anchors(guest_mol2: Path) -> tuple[str, str]:
@@ -31,46 +31,10 @@ def detect_guest_anchors(guest_mol2: Path) -> tuple[str, str]:
     preferred over C/other); ties broken by atom score (more central /
     branching atom → g2).  g1 = the other atom.
     """
-    text = guest_mol2.read_text()
-
-    # Build a clean RDKit-readable copy: replace GAFF atom-type column with
-    # the element symbol derived from the atom name (e.g. 'c3' → 'C').
-    out, in_atom = [], False
-    coords_raw: list[tuple[float, float, float]] = []
-    for line in text.splitlines(keepends=True):
-        if in_atom and line.startswith("@"):
-            in_atom = False
-        if in_atom:
-            parts = line.rstrip().split()
-            if len(parts) >= 6:
-                aid, name, x, y, z = parts[:5]
-                tail = parts[6:]
-                element = re.sub(r"\d+", "", name) or "X"
-                coords_raw.append((float(x), float(y), float(z)))
-                line = (
-                    f"{int(aid):>7} {name:<8} "
-                    f"{float(x):>10.4f} {float(y):>10.4f} {float(z):>10.4f} "
-                    f"{element:<10}" + (" " + " ".join(tail) if tail else "") + "\n"
-                )
-        out.append(line)
-        if line.startswith("@<TRIPOS>ATOM"):
-            in_atom = True
-
-    mol = Chem.MolFromMol2Block("".join(out), removeHs=False, sanitize=False)
-    if mol is None:
-        raise RuntimeError(f"rdkit failed to parse {guest_mol2}")
-
-    names: list[str] = []
-    in_atom = False
-    for line in text.splitlines():
-        if line.startswith("@"):
-            in_atom = line.startswith("@<TRIPOS>ATOM")
-            continue
-        if in_atom:
-            parts = line.split()
-            if len(parts) >= 2:
-                names.append(parts[1])
-
+    mol = mol_from_mol2(guest_mol2, sanitize=False)
+    records = mol2_atoms(guest_mol2)
+    names = [r[0] for r in records]
+    coords_raw = [r[1:] for r in records]
     coords = np.array(coords_raw)
 
     heavy_idxs = [
