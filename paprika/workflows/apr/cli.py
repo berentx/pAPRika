@@ -234,6 +234,9 @@ def _dispatch_command(args) -> None:
 
     args.tags = _parse_tags(cfg, args.tag)
 
+    if args.cmd in ("init", "run"):
+        cfg.require_engine()
+
     if args.cmd == "init":
         stage_init(cfg, args)
     elif args.cmd == "run":

@@ -360,14 +360,20 @@ class Config:
             errs.append(
                 f"engine: cupotential needs platform: CUDA (got {self.platform!r})"
             )
-        if not errs:
-            reason = cupotential_import_error()
-            if reason is not None:
-                errs.append(
-                    f"engine: cupotential but nv_openmm_plugin is not usable "
-                    f"in this environment ({reason})"
-                )
         return errs
+
+    def require_engine(self) -> None:
+        """Raise ConfigError if the configured engine cannot run in this
+        environment. Called by the stages that simulate (init, run), not by
+        validate(), so `analysis` works in an environment without the plugin."""
+        if self.engine != "cupotential":
+            return
+        reason = cupotential_import_error()
+        if reason is not None:
+            raise ConfigError(
+                f"engine: cupotential but nv_openmm_plugin is not usable "
+                f"in this environment ({reason})"
+            )
 
     def _rest2_errors(self) -> list[str]:
         if not isinstance(self.rest2, bool):

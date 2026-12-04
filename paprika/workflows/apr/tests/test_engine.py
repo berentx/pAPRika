@@ -57,8 +57,13 @@ def test_cupotential_requires_plugin(monkeypatch):
         "paprika.workflows.apr.config.cupotential_import_error",
         lambda: "ImportError: No module named 'nv_openmm_plugin'",
     )
+    cfg = _cfg(engine="cupotential")
+    # validate() must not need the plugin (analysis runs without it) ...
+    cfg.validate()
+    # ... the simulating stages do.
     with pytest.raises(ConfigError, match="nv_openmm_plugin is not usable"):
-        _cfg(engine="cupotential").validate()
+        cfg.require_engine()
+    _cfg(engine="openmm").require_engine()
 
 
 def test_cupotential_valid_when_plugin_present(plugin_ok):
