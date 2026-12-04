@@ -1,26 +1,25 @@
-"""apr_cd CLI: init / run / analysis."""
+"""APR workflow CLI: init / run / analysis.
+
+Run as ``python -m paprika.workflows.apr.cli <subcommand>`` (or through the
+``apr/cli.py`` shim) from the project directory.
+"""
 import argparse
 import logging
 from pathlib import Path
 
-from _config import load_config, TAGS
+from .config import TAGS, Config, load_config
+
+logger = logging.getLogger('apr')
 
 
-logger = logging.getLogger('apr_cd')
-logging.basicConfig(level=logging.INFO,
-                    format='[%(asctime)s] %(levelname)s %(name)s: %(message)s',
-                    datefmt='%H:%M:%S')
-
-
-def _parse_tags(s: str):
+def _parse_tags(cfg: Config, s: str):
     """Resolve the --tag argument.
 
-      'all' → C.tags from config (defaults to all 4 if config doesn't set it)
+      'all' → cfg.tags from config (defaults to all 4 if config doesn't set it)
       'uu' or 'uu,du' → those exact tags (must be in TAGS)
     """
-    from _config import C
     if s == 'all':
-        enabled = list(getattr(C, 'tags', None) or TAGS.keys())
+        enabled = list(getattr(cfg, 'tags', None) or TAGS.keys())
         for t in enabled:
             if t not in TAGS:
                 raise SystemExit(f'config.tags has unknown tag: {t!r}; '
@@ -33,15 +32,47 @@ def _parse_tags(s: str):
     return tags
 
 
-def main():
-    parser = argparse.ArgumentParser(description='apr_cd: two-orientation APR')
+def stage_init(cfg: Config, args) -> None:
+    """Run shared param once, then dispatch per-tag workers
+    (build → solvate → equil → windows → build_systems) across the GPU pool."""
+    from ..common.param import stage_param
+    from .dispatch import run_tag_pool
+    from .paths import paths
+
+    P = paths(cfg)
+    P.root.mkdir(parents=True, exist_ok=True)
+
+    # Shared parametrization (CPU, ~hours for big hosts but cached after).
+    logger.info('=== shared param ===')
+    stage_param(cfg, P)
+
+    # Per-tag init across the GPU pool.
+    tags = args.tags
+    log_dir = P.root / 'logs'
+    logger.info(f'=== per-tag init (tags={tags}) ===')
+    run_tag_pool(cfg, tags, log_dir)
+
+    # Final summary
+    for t in tags:
+        T = P.tag(t)
+        ok = T.pull_done.exists()
+        n_xml = len(list(T.windows_dir.glob('*/system.xml'))) \
+            if T.windows_dir.exists() else 0
+        logger.info(f'  [{t}] pull.done={ok}, system.xml={n_xml}')
+
+
+def main(argv=None):
+    logging.basicConfig(level=logging.INFO,
+                        format='[%(asctime)s] %(levelname)s %(name)s: %(message)s',
+                        datefmt='%H:%M:%S')
+    parser = argparse.ArgumentParser(description='APR free-energy workflow')
     parser.add_argument('--config', default='config.yml',
                         help='path to config.yml (default: ./config.yml)')
     parser.add_argument('-v', '--verbose', action='store_true')
     sub = parser.add_subparsers(dest='cmd', required=True)
 
-    p_init = sub.add_parser('init', help='build, solvate, equil, SMD, extract '
-                                          'snapshots for each tag')
+    p_init = sub.add_parser('init', help='build, solvate, equil, seed windows '
+                                         'and build system.xml for each tag')
     p_init.add_argument('--tag', default='all',
                         help='comma list of tags or "all" (default: all)')
     p_init.add_argument('--gpu', help='comma list of GPU indices (overrides cuda_gpus)')
@@ -49,7 +80,7 @@ def main():
                         help='MPS slots per GPU (overrides config)')
 
     p_run = sub.add_parser('run', help='run minimize+equil+production for each '
-                                        '(tag, window)')
+                                       '(tag, window)')
     p_run.add_argument('--tag', default='all')
     p_run.add_argument('--window', default='all',
                        help='single window name (e.g., p005) or "all"')
@@ -70,32 +101,30 @@ def main():
                             'independently per tag (requires that all tags '
                             'have their own production data on disk)')
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
-    load_config(Path(args.config))
+    cfg = load_config(Path(args.config))
 
     # Apply CLI overrides
-    from _config import C
     if getattr(args, 'gpu', None):
-        C.cuda_gpus = args.gpu.split(',')
+        cfg.cuda_gpus = args.gpu.split(',')
     if getattr(args, 'mps_per_gpu', None):
-        C.mps_per_gpu = args.mps_per_gpu
+        cfg.mps_per_gpu = args.mps_per_gpu
     if getattr(args, 'no_share', False):
-        C.share_phases = {}
+        cfg.share_phases = {}
 
-    args.tags = _parse_tags(args.tag)
+    args.tags = _parse_tags(cfg, args.tag)
 
     if args.cmd == 'init':
-        from init import stage_init
-        stage_init(args)
+        stage_init(cfg, args)
     elif args.cmd == 'run':
-        from run import stage_run
-        stage_run(args)
+        from .run import stage_run
+        stage_run(cfg, args)
     elif args.cmd == 'analysis':
-        from analysis import stage_analysis
-        stage_analysis(args)
+        from .analysis import stage_analysis
+        stage_analysis(cfg, args)
 
 
 if __name__ == '__main__':

@@ -9,7 +9,7 @@ Flow:
   4. parmed: add D1, D2, D3 dummies at z = d0 + sign(d0)·{0, 3, 5.2}
   5. tleap-rebuild with dummies                             → apr.{prmtop,rst7,pdb}
 
-`d0` magnitude comes from C.d0_ang; sign from TAGS[tag]['d0_sign'].
+`d0` magnitude comes from cfg.d0_ang; sign from TAGS[tag]['d0_sign'].
 """
 from __future__ import annotations
 
@@ -23,20 +23,21 @@ import parmed as pmd
 
 from paprika.build import align, dummy
 
-from _config import C, TAGS, paths
+from .config import TAGS, Config
+from .paths import paths
 
 
 logger = logging.getLogger('build')
 
 
-def get_tag_anchors(tag: str) -> tuple[str, str]:
+def get_tag_anchors(cfg: Config, tag: str) -> tuple[str, str]:
     """Return (g1_atomname, g2_atomname) for this tag.
 
     The 4 tags sample 2 guest poses × 2 pull directions:
 
-      pose P  (uu, ud):  C.g1 at host-relative −z, C.g2 at +z. Used when
+      pose P  (uu, ud):  cfg.g1 at host-relative −z, cfg.g2 at +z. Used when
                          flip_guest=False.
-      pose Q  (du, dd):  midpoint-flipped P (C.g1 at +z, C.g2 at −z).
+      pose Q  (du, dd):  midpoint-flipped P (cfg.g1 at +z, cfg.g2 at −z).
                          uu↔du and ud↔dd have the same guest envelope with
                          head/tail atom labels swapped — i.e. they are
                          mirror-label images of each other.
@@ -45,15 +46,15 @@ def get_tag_anchors(tag: str) -> tuple[str, str]:
       d0>0  (ud, dd):    DM1 stack at +z (above host).
 
     G1 (the anchor — held 6 Å from D1 with angle D2-D1-G1 = 180°) is
-    whichever of (C.g1, C.g2) sits on the dummy side of the pose. That's
+    whichever of (cfg.g1, cfg.g2) sits on the dummy side of the pose. That's
     a swap iff exactly one of {pose-flipped, d0-positive} is true:
 
       tag | flip | d0>0 | swap? | (G1,           G2)
       ----|------|------|-------|---------------------------
-      uu  | F    | F    | F     | (C.g1=tail,    C.g2=head)
-      ud  | F    | T    | T     | (C.g2=head,    C.g1=tail)
-      du  | T    | F    | T     | (C.g2=head,    C.g1=tail)
-      dd  | T    | T    | F     | (C.g1=tail,    C.g2=head)
+      uu  | F    | F    | F     | (cfg.g1=tail,    cfg.g2=head)
+      ud  | F    | T    | T     | (cfg.g2=head,    cfg.g1=tail)
+      du  | T    | F    | T     | (cfg.g2=head,    cfg.g1=tail)
+      dd  | T    | T    | F     | (cfg.g1=tail,    cfg.g2=head)
 
     Within each pose pair {uu,ud} or {du,dd}, the guest position is
     identical — only DM1's side flips. The angle restraint D1-G1-G2 = 180°
@@ -62,12 +63,12 @@ def get_tag_anchors(tag: str) -> tuple[str, str]:
     flip = TAGS[tag]['flip_guest']
     d0_pos = TAGS[tag]['d0_sign'] > 0
     if flip ^ d0_pos:
-        return C.g2, C.g1
-    return C.g1, C.g2
+        return cfg.g2, cfg.g1
+    return cfg.g1, cfg.g2
 
 
-def signed_d0(tag: str) -> float:
-    return TAGS[tag]['d0_sign'] * abs(C.d0_ang)
+def signed_d0(cfg: Config, tag: str) -> float:
+    return TAGS[tag]['d0_sign'] * abs(cfg.d0_ang)
 
 
 # ── tleap builds ─────────────────────────────────────────────────────────────
@@ -79,19 +80,19 @@ set default PBRadii mbondi2
 """
 
 
-def _tleap_build_vac(matched_pdb: Path, host_mol2: Path, host_frcmod: Path,
+def _tleap_build_vac(cfg: Config, matched_pdb: Path, host_mol2: Path, host_frcmod: Path,
                      guest_mol2: Path, guest_frcmod: Path, out_dir: Path,
                      with_dummy: bool = False) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     prefix = 'apr' if with_dummy else 'vac'
-    lines = [_TLEAP_HEADER.format(gaff=C.gaff)]
+    lines = [_TLEAP_HEADER.format(gaff=cfg.gaff)]
     # Custom atom types / extra parameter sets must load before the templates.
-    lines += list(getattr(C, 'extra_leap_lines', None) or [])
+    lines += list(getattr(cfg, 'extra_leap_lines', None) or [])
     lines += [
         f'loadamberparams {host_frcmod.resolve()}',
-        f'{C.host_resname} = loadmol2 {host_mol2.resolve()}',
+        f'{cfg.host_resname} = loadmol2 {host_mol2.resolve()}',
         f'loadamberparams {guest_frcmod.resolve()}',
-        f'{C.guest_resname} = loadmol2 {guest_mol2.resolve()}',
+        f'{cfg.guest_resname} = loadmol2 {guest_mol2.resolve()}',
     ]
     if with_dummy:
         lines += [
@@ -118,13 +119,13 @@ def _tleap_build_vac(matched_pdb: Path, host_mol2: Path, host_frcmod: Path,
 
 # ── Geometry transforms ──────────────────────────────────────────────────────
 
-def _zalign(structure: pmd.Structure, g1_name: str, g2_name: str) -> pmd.Structure:
-    G1 = f':{C.guest_resname}&@{g1_name}'
-    G2 = f':{C.guest_resname}&@{g2_name}'
+def _zalign(cfg: Config, structure: pmd.Structure, g1_name: str, g2_name: str) -> pmd.Structure:
+    G1 = f':{cfg.guest_resname}&@{g1_name}'
+    G2 = f':{cfg.guest_resname}&@{g2_name}'
     return align.zalign(structure, G1, G2)
 
 
-def _recenter_host_to_origin(structure: pmd.Structure) -> tuple[float, float, float]:
+def _recenter_host_to_origin(cfg: Config, structure: pmd.Structure) -> tuple[float, float, float]:
     """Translate the entire structure so the host's geometric center is at
     the origin.
 
@@ -139,11 +140,11 @@ def _recenter_host_to_origin(structure: pmd.Structure) -> tuple[float, float, fl
     original host center).
     """
     host_atoms = [a for a in structure.atoms
-                  if a.residue.name == C.host_resname]
+                  if a.residue.name == cfg.host_resname]
     n = len(host_atoms)
     if n == 0:
         raise RuntimeError(
-            f'no host atoms found for resname {C.host_resname!r}')
+            f'no host atoms found for resname {cfg.host_resname!r}')
     hx = sum(a.xx for a in host_atoms) / n
     hy = sum(a.xy for a in host_atoms) / n
     hz = sum(a.xz for a in host_atoms) / n
@@ -154,18 +155,18 @@ def _recenter_host_to_origin(structure: pmd.Structure) -> tuple[float, float, fl
     return (-hx, -hy, -hz)
 
 
-def _atom_pos(structure: pmd.Structure, atom_name: str,
+def _atom_pos(cfg: Config, structure: pmd.Structure, atom_name: str,
               residue_name: str = '') -> tuple[float, float, float]:
     """Return (xx, xy, xz) of the first atom matching name (and optional
-    residue name; defaults to C.guest_resname) in the structure."""
-    rn = residue_name or C.guest_resname
+    residue name; defaults to cfg.guest_resname) in the structure."""
+    rn = residue_name or cfg.guest_resname
     for a in structure.atoms:
         if a.residue.name == rn and a.name == atom_name:
             return (float(a.xx), float(a.xy), float(a.xz))
     raise RuntimeError(f'atom {atom_name!r} not found in residue {rn!r}')
 
 
-def _flip_guest_180_about_x_at_origin(structure: pmd.Structure) -> None:
+def _flip_guest_180_about_x_at_origin(cfg: Config, structure: pmd.Structure) -> None:
     """Rotate ONLY the guest 180° about the x-axis through the origin.
     Map: (x, y, z) → (x, -y, -z) for guest atoms; host untouched.
 
@@ -176,17 +177,17 @@ def _flip_guest_180_about_x_at_origin(structure: pmd.Structure) -> None:
     host's intrinsic chirality). Host position is identical across all 4
     tags; only the guest moves."""
     for atom in structure.atoms:
-        if atom.residue.name == C.guest_resname:
+        if atom.residue.name == cfg.guest_resname:
             atom.xy = -atom.xy
             atom.xz = -atom.xz
 
 
-def _guest_anchor_z(structure: pmd.Structure, atom_name: str) -> float:
+def _guest_anchor_z(cfg: Config, structure: pmd.Structure, atom_name: str) -> float:
     for a in structure.atoms:
-        if a.residue.name == C.guest_resname and a.name == atom_name:
+        if a.residue.name == cfg.guest_resname and a.name == atom_name:
             return float(a.xz)
     raise RuntimeError(f'guest anchor {atom_name!r} not found in '
-                       f':{C.guest_resname}')
+                       f':{cfg.guest_resname}')
 
 
 def _add_dummy_stack(structure: pmd.Structure, d0: float,
@@ -224,7 +225,7 @@ def _add_dummy_stack(structure: pmd.Structure, d0: float,
 
 # ── Stage entrypoint ─────────────────────────────────────────────────────────
 
-def stage_build(tag: str, params: dict) -> None:
+def stage_build(cfg: Config, tag: str, params: dict) -> None:
     """
     Build the per-tag vacuum complex with dummies.
 
@@ -234,15 +235,15 @@ def stage_build(tag: str, params: dict) -> None:
     Outputs (under <tag>/complex/):
         apr.prmtop, apr.rst7, apr.pdb
     """
-    P = paths()
+    P = paths(cfg)
     T = P.tag(tag)
     if T.vac_top.exists() and T.vac_rst7.exists():
         logger.info(f'[{tag}] vac complex exists, skipping build')
         return
 
     T.complex_dir.mkdir(parents=True, exist_ok=True)
-    g1, g2 = get_tag_anchors(tag)
-    d0 = signed_d0(tag)
+    g1, g2 = get_tag_anchors(cfg, tag)
+    d0 = signed_d0(cfg, tag)
     flip = TAGS[tag]['flip_guest']
     logger.info(f'[{tag}] build: flip_guest={flip}, d0={d0:+.1f}, '
                 f'(g1,g2)=({g1},{g2})')
@@ -250,7 +251,7 @@ def stage_build(tag: str, params: dict) -> None:
     # 1) raw vacuum complex
     vac_top = T.complex_dir / 'vac.prmtop'
     if not vac_top.exists():
-        _tleap_build_vac(params['complex_matched'],
+        _tleap_build_vac(cfg, params['complex_matched'],
                          params['host_mol2'], params['host_frcmod'],
                          params['guest_mol2'], params['guest_frcmod'],
                          T.complex_dir, with_dummy=False)
@@ -261,8 +262,8 @@ def stage_build(tag: str, params: dict) -> None:
     structure = pmd.load_file(str(T.complex_dir / 'vac.prmtop'),
                               str(T.complex_dir / 'vac.rst7'),
                               structure=True)
-    structure = _zalign(structure, C.g1, C.g2)
-    shift = _recenter_host_to_origin(structure)
+    structure = _zalign(cfg, structure, cfg.g1, cfg.g2)
+    shift = _recenter_host_to_origin(cfg, structure)
     logger.info(f'[{tag}] host recentered to origin (shift Δ='
                 f'{shift[0]:+.3f}, {shift[1]:+.3f}, {shift[2]:+.3f})')
 
@@ -274,17 +275,17 @@ def stage_build(tag: str, params: dict) -> None:
     # secondary-face pose. (An earlier midpoint-pivot flip conserved the
     # guest's own midpoint and left the head parked mid-cavity — wrong.)
     if flip:
-        z1 = _guest_anchor_z(structure, C.g1)
-        z2 = _guest_anchor_z(structure, C.g2)
+        z1 = _guest_anchor_z(cfg, structure, cfg.g1)
+        z2 = _guest_anchor_z(cfg, structure, cfg.g2)
         logger.info(f'[{tag}] guest flip about host center '
                     f'(origin); pre-flip G1@{z1:.3f}, G2@{z2:.3f}')
-        _flip_guest_180_about_x_at_origin(structure)
+        _flip_guest_180_about_x_at_origin(cfg, structure)
 
     # 4) add dummy stack pointing away from host, anchored to G1's final
     # position. `g1` was resolved by get_tag_anchors above and is the atom on
-    # the dummy side of the guest (C.g1 for d0<0 in pose P / d0>0 in pose Q;
-    # C.g2 for d0>0 in pose P / d0<0 in pose Q).
-    g1_pos = _atom_pos(structure, g1)
+    # the dummy side of the guest (cfg.g1 for d0<0 in pose P / d0>0 in pose Q;
+    # cfg.g2 for d0>0 in pose P / d0<0 in pose Q).
+    g1_pos = _atom_pos(cfg, structure, g1)
     logger.info(f'[{tag}] effective G1 ({g1}) at '
                 f'({g1_pos[0]:+.3f}, {g1_pos[1]:+.3f}, {g1_pos[2]:+.3f})')
     structure = _add_dummy_stack(structure, d0, g1_pos)
@@ -304,7 +305,7 @@ def stage_build(tag: str, params: dict) -> None:
                            filepath=str(T.complex_dir / 'dm3.mol2'))
 
     # 6) rebuild via tleap (so the prmtop has dummies registered)
-    _tleap_build_vac(aligned_pdb,
+    _tleap_build_vac(cfg, aligned_pdb,
                      params['host_mol2'], params['host_frcmod'],
                      params['guest_mol2'], params['guest_frcmod'],
                      T.complex_dir, with_dummy=True)

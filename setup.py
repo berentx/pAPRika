@@ -31,7 +31,10 @@ setup(
     # Optional include package data to ship with your package
     # Comment out this line to prevent the files from being packaged with your software
     # Extend/modify the list to include/exclude other items as need be
-    package_data={"paprika": ["data/*.dat"]},
+    package_data={
+        "paprika": ["data/*.dat"],
+        "paprika.workflows.apr": ["data/*.yml", "data/*/*.mol2", "data/*/*.frcmod"],
+    },
     include_package_data=True,
     install_requires=["numpy"]
     # Additional entries you may want simply uncomment the lines you want and fill in the data

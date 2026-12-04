@@ -16,8 +16,9 @@ import openmm
 import openmm.app as app
 import openmm.unit as unit
 
-from _config import C, TAGS, paths, timestep_ps
-from _dispatch import run_window_pool
+from .config import Config
+from .dispatch import run_window_pool
+from .paths import paths
 
 
 logger = logging.getLogger('run')
@@ -121,29 +122,29 @@ def _is_hydrogen(atom) -> bool:
     return atom.element is not None and atom.element.symbol == 'H'
 
 
-def _solute_indices(topology) -> list:
+def _solute_indices(cfg: Config, topology) -> list:
     """Host + guest + dummy atom indices. Identical set and ordering in every
     window (solvation appends water after them), which is what makes the
     cross-window solute transplant in `_unjam` valid."""
-    keep = (C.host_resname, C.guest_resname) + _SOLUTE_RESNAMES
+    keep = (cfg.host_resname, cfg.guest_resname) + _SOLUTE_RESNAMES
     return [a.index for a in _iter_atoms(topology) if a.residue.name in keep]
 
 
-def _host_guest_min_dist(positions_nm, topology) -> float:
+def _host_guest_min_dist(cfg: Config, positions_nm, topology) -> float:
     """Smallest host↔guest heavy-atom distance (nm)."""
     import numpy as np
     from scipy.spatial import cKDTree
 
     host = [a.index for a in _iter_atoms(topology)
-            if a.residue.name == C.host_resname and not _is_hydrogen(a)]
+            if a.residue.name == cfg.host_resname and not _is_hydrogen(a)]
     guest = [a.index for a in _iter_atoms(topology)
-             if a.residue.name == C.guest_resname and not _is_hydrogen(a)]
+             if a.residue.name == cfg.guest_resname and not _is_hydrogen(a)]
     x = np.asarray(positions_nm)
     d, _ = cKDTree(x[guest]).query(x[host], k=1)
     return float(d.min())
 
 
-def _donor_solute_pose(window_dir: Path, topology, n_solute: int):
+def _donor_solute_pose(cfg: Config, window_dir: Path, topology, n_solute: int):
     """Solute coordinates (nm) from the nearest λ-neighbour that is itself clean.
 
     Neighbouring pull windows differ by one `pull_offset` (0.4 Å) in restraint
@@ -168,13 +169,13 @@ def _donor_solute_pose(window_dir: Path, topology, n_solute: int):
         pos = np.asarray(
             state.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
         # Reject a donor that is itself jammed, or we just copy the pathology.
-        if _host_guest_min_dist(pos, topology) < JAM_MIN_DIST_NM:
+        if _host_guest_min_dist(cfg, pos, topology) < JAM_MIN_DIST_NM:
             logger.warning(f'[{name}] donor {cand.name} is itself jammed; skipping')
             continue
         yield cand.name, pos[:n_solute]
 
 
-def _unjam(sim, window_dir: Path) -> None:
+def _unjam(cfg: Config, sim, window_dir: Path) -> None:
     """Detect a mechanically jammed guest and reseed the solute from a neighbour.
 
     Runs after minimization. Raises if the jam survives every donor, so the window
@@ -186,23 +187,23 @@ def _unjam(sim, window_dir: Path) -> None:
         return np.asarray(sim.context.getState(getPositions=True)
                           .getPositions(asNumpy=True).value_in_unit(unit.nanometer))
 
-    d = _host_guest_min_dist(current(), sim.topology)
+    d = _host_guest_min_dist(cfg, current(), sim.topology)
     if d >= JAM_MIN_DIST_NM:
         return
 
-    n_solute = len(_solute_indices(sim.topology))
+    n_solute = len(_solute_indices(cfg, sim.topology))
     logger.warning(f'[{window_dir.name}] guest JAMMED in the host wall '
                    f'(host–guest min {d * 10:.2f} Å < {JAM_MIN_DIST_NM * 10:.2f} Å) '
                    f'— reseeding the solute from a neighbouring window')
     for donor_name, donor_solute in _donor_solute_pose(
-            window_dir, sim.topology, n_solute):
+            cfg, window_dir, sim.topology, n_solute):
         pos = current()
         pos[:n_solute] = donor_solute
         sim.context.setPositions(pos * unit.nanometer)
         # Transplanting the solute leaves this window's water overlapping it;
         # that is the ordinary huge-energy start the nudge path already handles.
         _minimize_with_clash_recovery(sim, window_dir)
-        d = _host_guest_min_dist(current(), sim.topology)
+        d = _host_guest_min_dist(cfg, current(), sim.topology)
         logger.warning(f'[{window_dir.name}] reseeded from {donor_name}: '
                        f'host–guest min now {d * 10:.2f} Å')
         if d >= JAM_MIN_DIST_NM:
@@ -214,10 +215,10 @@ def _unjam(sim, window_dir: Path) -> None:
         f'meaningless dU/dλ')
 
 
-def _run_minimize_and_equil(window_dir: Path, gpu_index: str) -> None:
+def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> None:
     if (window_dir / 'equilibration.rst').exists():
         return
-    temp = float(C.temperature_K) * unit.kelvin
+    temp = float(cfg.temperature_K) * unit.kelvin
 
     with open(window_dir / 'system.xml') as f:
         system = openmm.XmlSerializer.deserialize(f.read())
@@ -233,7 +234,7 @@ def _run_minimize_and_equil(window_dir: Path, gpu_index: str) -> None:
     sim.context.setPositions(coords.positions)
 
     _minimize_with_clash_recovery(sim, window_dir)
-    _unjam(sim, window_dir)
+    _unjam(cfg, sim, window_dir)
     state = sim.context.getState(getPositions=True)
     with open(window_dir / 'minimized.pdb', 'w') as f:
         app.PDBFile.writeFile(sim.topology, state.getPositions(), f, keepIds=True)
@@ -251,6 +252,7 @@ def _run_minimize_and_equil(window_dir: Path, gpu_index: str) -> None:
                                   enforcePeriodicBox=True)
     import numpy as _np
     d_post = _host_guest_min_dist(
+        cfg,
         _np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)),
         sim.topology)
     if d_post < JAM_MIN_DIST_NM:
@@ -294,7 +296,7 @@ def _production_complete(window_dir: Path, ns: float) -> bool:
     return done_ns >= ns
 
 
-def _run_production(window_dir: Path, ns: float, gpu_index: str) -> None:
+def _run_production(cfg: Config, window_dir: Path, ns: float, gpu_index: str) -> None:
     """Run production to `ns`, retrying once at half timestep if it blows up.
 
     A handful of pull windows NaN a few ps into production at the HMR 4 fs
@@ -306,22 +308,22 @@ def _run_production(window_dir: Path, ns: float, gpu_index: str) -> None:
     equilibrated state rather than appending to a diverging run.
     """
     try:
-        _production_pass(window_dir, ns, gpu_index, timestep_ps())
+        _production_pass(cfg, window_dir, ns, gpu_index, cfg.timestep_ps())
         return
     except openmm.OpenMMException as exc:
         if 'nan' not in str(exc).lower():
             raise
-        half = timestep_ps() / 2.0
+        half = cfg.timestep_ps() / 2.0
         logger.warning(f'[{window_dir.name}] production diverged at '
-                       f'{timestep_ps() * 1000:.1f} fs ({exc}); discarding the '
+                       f'{cfg.timestep_ps() * 1000:.1f} fs ({exc}); discarding the '
                        f'partial trajectory and retrying at {half * 1000:.1f} fs')
 
     for stale in ('production.dcd', 'production.rst', 'production.log'):
         (window_dir / stale).unlink(missing_ok=True)
-    _production_pass(window_dir, ns, gpu_index, half)
+    _production_pass(cfg, window_dir, ns, gpu_index, half)
 
 
-def _production_pass(window_dir: Path, ns: float, gpu_index: str,
+def _production_pass(cfg: Config, window_dir: Path, ns: float, gpu_index: str,
                      timestep_ps_: float) -> None:
     """Run production until the trajectory reaches `ns` total. EXTENDS an
     existing run rather than redoing it: if production.dcd already holds some
@@ -349,7 +351,7 @@ def _production_pass(window_dir: Path, ns: float, gpu_index: str,
     extending = done_frames > 0 and prod_rst.exists()
     remaining = target_steps - done_steps if extending else target_steps
 
-    temp = float(C.temperature_K) * unit.kelvin
+    temp = float(cfg.temperature_K) * unit.kelvin
     with open(window_dir / 'system.xml') as f:
         system = openmm.XmlSerializer.deserialize(f.read())
     coords = app.PDBFile(str(window_dir / 'minimized.pdb'))
@@ -392,7 +394,7 @@ def _production_pass(window_dir: Path, ns: float, gpu_index: str,
         f.write(openmm.XmlSerializer.serialize(state))
 
 
-def _is_shared_window(tag: str, window: str) -> tuple[bool, str]:
+def _is_shared_window(cfg: Config, tag: str, window: str) -> tuple[bool, str]:
     """Check if `(tag, window)` is a shared-phase consumer per config.
 
     Returns (is_shared, source_tag). The decision is purely config-driven —
@@ -403,26 +405,26 @@ def _is_shared_window(tag: str, window: str) -> tuple[bool, str]:
     phase = {'a': 'attach', 'p': 'pull', 'r': 'release'}.get(phase_prefix)
     if phase is None:
         return False, ''
-    mapping = (getattr(C, 'share_phases', None) or {}).get(phase, {})
+    mapping = (getattr(cfg, 'share_phases', None) or {}).get(phase, {})
     if tag in mapping:
         source = mapping[tag]
         # Only share if the source tag is actually being run; otherwise this
         # tag must run the phase itself (e.g. tags=[ud,dd] with uu/du dropped).
-        if source in C.tags:
+        if source in cfg.tags:
             return True, source
     return False, ''
 
 
-def run_window(tag: str, window: str, ns: float, gpu_index: str) -> None:
+def run_window(cfg: Config, tag: str, window: str, ns: float, gpu_index: str) -> None:
     """Run minimize → equil → production for one (tag, window). Worker entry."""
-    if window.startswith('r') and not (C.h1 and C.h2 and C.h3):
+    if window.startswith('r') and not (cfg.h1 and cfg.h2 and cfg.h3):
         logger.info(f'[{tag}/{window}] no host restraints — release contributes 0; skipping')
         return
-    shared, source = _is_shared_window(tag, window)
+    shared, source = _is_shared_window(cfg, tag, window)
     if shared:
         logger.info(f'[{tag}/{window}] phase shared from {source}; skipping run')
         return
-    P = paths()
+    P = paths(cfg)
     T = P.tag(tag)
     d = T.windows_dir / window
     if not (d / 'system.xml').exists():
@@ -431,14 +433,14 @@ def run_window(tag: str, window: str, ns: float, gpu_index: str) -> None:
         logger.info(f'[{tag}/{window}] production already ≥ {ns} ns, skipping')
         return
     logger.info(f'[{tag}/{window}] minimize + equil + production ({ns} ns)')
-    _run_minimize_and_equil(d, gpu_index)
-    _run_production(d, ns, gpu_index)
+    _run_minimize_and_equil(cfg, d, gpu_index)
+    _run_production(cfg, d, ns, gpu_index)
 
 
 # ── Stage entry ──────────────────────────────────────────────────────────────
 
-def _enumerate_jobs(tags: list[str], window_filter: str, ns: float):
-    P = paths()
+def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float):
+    P = paths(cfg)
     jobs = []
     for tag in tags:
         T = P.tag(tag)
@@ -455,11 +457,11 @@ def _enumerate_jobs(tags: list[str], window_filter: str, ns: float):
                 continue
             if _production_complete(d, ns):
                 continue
-            if w.startswith('r') and not (C.h1 and C.h2 and C.h3):
+            if w.startswith('r') and not (cfg.h1 and cfg.h2 and cfg.h3):
                 logger.info(f'[{tag}/{w}] no host restraints — release contributes 0; '
                             f'not dispatching')
                 continue
-            shared, source = _is_shared_window(tag, w)
+            shared, source = _is_shared_window(cfg, tag, w)
             if shared:
                 logger.info(f'[{tag}/{w}] phase shared from {source}; '
                             f'not dispatching')
@@ -468,12 +470,12 @@ def _enumerate_jobs(tags: list[str], window_filter: str, ns: float):
     return jobs
 
 
-def stage_run(args) -> None:
-    P = paths()
-    jobs = _enumerate_jobs(args.tags, args.window, args.ns)
+def stage_run(cfg: Config, args) -> None:
+    P = paths(cfg)
+    jobs = _enumerate_jobs(cfg, args.tags, args.window, args.ns)
     if not jobs:
         logger.info('nothing to run — all windows already ≥ target ns or '
                     'no system.xml found')
         return
     logger.info(f'dispatching {len(jobs)} (tag, window) jobs')
-    run_window_pool(jobs, log_dir=P.root / 'logs')
+    run_window_pool(cfg, jobs, log_dir=P.root / 'logs')

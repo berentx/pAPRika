@@ -15,10 +15,9 @@ import multiprocessing
 import os
 import sys
 import time
-from dataclasses import asdict
 from pathlib import Path
 
-from _config import C
+from .config import Config
 
 
 logger = logging.getLogger('dispatch')
@@ -36,23 +35,22 @@ def _entry_init(tag: str, gpu_index: str, cwd_str: str,
                          format='[%(asctime)s] %(levelname)s %(name)s: %(message)s',
                          datefmt='%H:%M:%S', stream=sys.stdout, force=True)
 
-    from _config import load_config_from_dict
-    load_config_from_dict(config_dict)
+    cfg = Config.from_dict(config_dict)
     # Restrict GPU to the assigned slot
-    C.cuda_gpus = [str(gpu_index)]
+    cfg.cuda_gpus = [str(gpu_index)]
 
     # Imports defer until in the spawned process to avoid CUDA context issues
     # in the parent.
-    from build import stage_build
-    from solvate import stage_solvate
-    from equil import stage_equil
-    from smd import stage_smd
-    from system import stage_build_systems
+    from .build import stage_build
+    from .equil import stage_equil
+    from .paths import paths
+    from .solvate import stage_solvate
+    from .system import stage_build_systems
+    from .windows import stage_windows
 
     # Param outputs are shared at top level — caller already ran stage_param.
     # Reconstruct the params dict from the standard layout.
-    from _config import paths
-    P = paths()
+    P = paths(cfg)
     params = {
         'host_mol2':   P.host_par_dir / 'host.mol2',
         'host_frcmod': P.host_par_dir / 'host.frcmod',
@@ -62,11 +60,11 @@ def _entry_init(tag: str, gpu_index: str, cwd_str: str,
     }
 
     print(f'=== tag={tag} on GPU {gpu_index} ===')
-    stage_build(tag, params)
-    stage_solvate(tag)
-    stage_equil(tag, gpu_index=gpu_index)
-    stage_smd(tag, gpu_index=gpu_index)
-    stage_build_systems(tag)
+    stage_build(cfg, tag, params)
+    stage_solvate(cfg, tag)
+    stage_equil(cfg, tag, gpu_index=gpu_index)
+    stage_windows(cfg, tag)
+    stage_build_systems(cfg, tag)
     print(f'=== tag={tag} init complete ===')
 
 
@@ -82,14 +80,13 @@ def _entry_run(tag: str, window: str, ns: float, gpu_index: str,
                          format='[%(asctime)s] %(levelname)s %(name)s: %(message)s',
                          datefmt='%H:%M:%S', stream=sys.stdout, force=True)
 
-    from _config import load_config_from_dict
-    load_config_from_dict(config_dict)
+    cfg = Config.from_dict(config_dict)
 
-    from run import run_window
-    run_window(tag, window, ns, gpu_index)
+    from .run import run_window
+    run_window(cfg, tag, window, ns, gpu_index)
 
 
-def _dispatch_loop(jobs: list, entry_fn, label: str) -> None:
+def _dispatch_loop(cfg: Config, jobs: list, entry_fn, label: str) -> None:
     """Generic spawn-pool loop. `jobs` is a list of (args_tuple, log_path).
     entry_fn is called in each subprocess with (*args, log_path).
 
@@ -97,9 +94,9 @@ def _dispatch_loop(jobs: list, entry_fn, label: str) -> None:
     GPU assignment is least-loaded (count concurrent workers per GPU) so
     job-time variance doesn't bias GPU occupancy.
     """
-    cuda_gpus = list(C.cuda_gpus)
+    cuda_gpus = list(cfg.cuda_gpus)
     n_gpus = max(1, len(cuda_gpus))
-    mps_per_gpu = max(1, int(C.mps_per_gpu))
+    mps_per_gpu = max(1, int(cfg.mps_per_gpu))
     max_concurrent = mps_per_gpu * n_gpus
 
     n = len(jobs)
@@ -111,12 +108,12 @@ def _dispatch_loop(jobs: list, entry_fn, label: str) -> None:
                 f'mps_per_gpu={mps_per_gpu}, max_concurrent={max_concurrent}')
 
     cwd_str = os.getcwd()
-    cfg_dict = dict(C.__dict__)
+    cfg_dict = cfg.to_dict()
     ctx = multiprocessing.get_context('spawn')
 
     try:
         from tqdm import tqdm
-        bar = tqdm(total=n, desc=f'apr_cd {label}', unit='job',
+        bar = tqdm(total=n, desc=f'apr {label}', unit='job',
                     dynamic_ncols=True)
     except ImportError:
         bar = None
@@ -184,16 +181,16 @@ def _dispatch_loop(jobs: list, entry_fn, label: str) -> None:
     logger.info(f'[{label}] all jobs complete')
 
 
-def run_tag_pool(tags: list[str], log_dir: Path) -> None:
+def run_tag_pool(cfg: Config, tags: list[str], log_dir: Path) -> None:
     """Dispatch one worker per tag through the GPU pool."""
     log_dir.mkdir(parents=True, exist_ok=True)
     jobs = [((t,), log_dir / f'init_{t}.log') for t in tags]
-    _dispatch_loop(jobs, _entry_init, label='init')
+    _dispatch_loop(cfg, jobs, _entry_init, label='init')
 
 
-def run_window_pool(jobs_specs: list[tuple], log_dir: Path) -> None:
+def run_window_pool(cfg: Config, jobs_specs: list[tuple], log_dir: Path) -> None:
     """jobs_specs: list of (tag, window, ns) tuples."""
     log_dir.mkdir(parents=True, exist_ok=True)
     jobs = [(spec, log_dir / f'run_{spec[0]}_{spec[1]}.log')
             for spec in jobs_specs]
-    _dispatch_loop(jobs, _entry_run, label='run')
+    _dispatch_loop(cfg, jobs, _entry_run, label='run')

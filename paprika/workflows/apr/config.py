@@ -1,8 +1,9 @@
 """
-Singleton config + paths for apr_cd.
+Configuration for the APR workflow.
 
-Loads config.yml at import time when called via the CLI; subprocess workers
-re-populate C from a serialized dict (see _dispatch.py).
+A :class:`Config` is loaded once from ``config.yml`` by the CLI and passed
+explicitly to every stage; dispatch workers receive it as a plain dict
+(:meth:`Config.to_dict`) and rebuild it with :meth:`Config.from_dict`.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ except ImportError:
 
 
 # 4 orientation tags. Each tag maps to (flip_guest, d0_sign).
-# d0 magnitude is C.d0_ang; sign comes from the table.
+# d0 magnitude is cfg.d0_ang; sign comes from the table.
 TAGS = {
     'uu': {'flip_guest': False, 'd0_sign': -1},   # guest up,   pull up   (default)
     'ud': {'flip_guest': False, 'd0_sign': +1},   # guest up,   pull down
@@ -109,7 +110,7 @@ class Config:
     #   dd = flipped pose,   G1=tail,            exit secondary   (≈ -s)
     # These are the two physically-distinct bound poses; their ΔG values are
     # Boltzmann-combined in analysis. Pull windows are translation-seeded and
-    # solvated per-window (see smd.py) — no SMD.
+    # solvated per-window (see windows.py) — no SMD.
     #   [uu]          — single natural orientation only
     #   [ud, dd]      — two-orientation protocol (default)
     tags: List[str] = field(default_factory=lambda: ['ud', 'dd'])
@@ -186,90 +187,25 @@ class Config:
         data = {k: v for k, v in data.items() if k in known}
         return cls(**data)
 
+    @classmethod
+    def from_dict(cls, d: dict) -> 'Config':
+        return cls(**d)
 
-# Module-level singleton. Populated by load_config() at CLI entry; subprocess
-# workers re-populate via dict (avoids re-reading config.yml).
-C = Config()
+    def to_dict(self) -> dict:
+        return asdict(self)
 
+    def timestep_ps(self) -> float:
+        """Return the integration timestep (ps) implied by `use_hmr`.
 
-def timestep_ps() -> float:
-    """Return the integration timestep (ps) implied by `use_hmr`.
-
-    4 fs with HMR (hydrogen mass repartitioned to ~3 amu);
-    2 fs without (standard masses + HBond constraints + rigid water).
-    """
-    return 0.004 if C.use_hmr else 0.002
-
-
-@dataclass
-class Paths:
-    root: Path           # project root (cwd at CLI invocation)
-    data_dir: Path       # apr_cd/data/ (bundled mol2/frcmod)
-    config_yml: Path
-    complex_pdb: Path
-
-    # Shared params (top level)
-    host_par_dir: Path
-    guest_par_dir: Path
-
-    def tag(self, tag: str) -> 'TagPaths':
-        return TagPaths(self.root / tag)
+        4 fs with HMR (hydrogen mass repartitioned to ~3 amu);
+        2 fs without (standard masses + HBond constraints + rigid water).
+        """
+        return 0.004 if self.use_hmr else 0.002
 
 
-@dataclass
-class TagPaths:
-    base: Path
-
-    @property
-    def complex_dir(self): return self.base / 'complex'
-    @property
-    def vac_top(self):     return self.complex_dir / 'apr.prmtop'
-    @property
-    def vac_rst7(self):    return self.complex_dir / 'apr.rst7'
-    @property
-    def vac_pdb(self):     return self.complex_dir / 'apr.pdb'
-    @property
-    def solvated_top(self):  return self.complex_dir / 'solvated.prmtop'
-    @property
-    def solvated_rst7(self): return self.complex_dir / 'solvated.rst7'
-    @property
-    def solvated_pdb(self):  return self.complex_dir / 'solvated.pdb'
-    @property
-    def equil_pdb(self):  return self.base / 'equil.pdb'
-    @property
-    def equil_rst7(self): return self.base / 'equil.rst7'
-    @property
-    def pull_done(self):  return self.base / 'pull.done'
-    @property
-    def windows_dir(self): return self.base / 'windows'
-    @property
-    def restraints_json(self): return self.windows_dir / 'restraints.json'
-    @property
-    def host_restraints_json(self):  return self.windows_dir / 'host_restraints.json'
-    @property
-    def guest_restraints_json(self): return self.windows_dir / 'guest_restraints.json'
-
-
-def paths(root: Optional[Path] = None) -> Paths:
-    root = Path(root or '.').resolve()
-    return Paths(
-        root=root,
-        data_dir=Path(__file__).resolve().parent / 'data',
-        config_yml=root / 'config.yml',
-        complex_pdb=root / C.complex,
-        host_par_dir=root / 'host',
-        guest_par_dir=root / 'guest',
-    )
-
-
-def load_config(path: Path = Path('config.yml')) -> None:
-    """Populate the module-level singleton C from a YAML file."""
+def load_config(path: Path = Path('config.yml')) -> Config:
+    """Load a :class:`Config` from a YAML file."""
+    path = Path(path)
     if not path.exists():
         raise SystemExit(f'config.yml not found at {path.resolve()}')
-    cfg = Config.from_yaml(path)
-    C.__dict__.update(asdict(cfg))
-
-
-def load_config_from_dict(d: dict) -> None:
-    """Subprocess worker entrypoint: populate C from a parent's dict."""
-    C.__dict__.update(d)
+    return Config.from_yaml(path)

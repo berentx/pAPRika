@@ -31,7 +31,8 @@ import numpy as np
 from paprika.io import load_restraints
 from paprika import analysis as apr_analysis
 
-from _config import C, paths
+from .config import Config
+from .paths import paths
 
 
 logger = logging.getLogger('analysis')
@@ -145,19 +146,19 @@ def _cache_is_stale(cache, T, tag: str) -> bool:
     return False
 
 
-def _shared_phases_for(tag: str) -> dict[str, str]:
+def _shared_phases_for(cfg: Config, tag: str) -> dict[str, str]:
     """Return {phase: source_tag} for phases this tag consumes from another.
-    Only returns entries where the source tag is actually active in C.tags."""
+    Only returns entries where the source tag is actually active in cfg.tags."""
     out: dict[str, str] = {}
-    for phase, mapping in (getattr(C, 'share_phases', None) or {}).items():
+    for phase, mapping in (getattr(cfg, 'share_phases', None) or {}).items():
         if tag in mapping and mapping[tag] != tag:
             source = mapping[tag]
-            if source in C.tags:
+            if source in cfg.tags:
                 out[phase] = source
     return out
 
 
-def _collect_with_sharing(fe, T_consumer, shared_for_tag: dict[str, str]) -> None:
+def _collect_with_sharing(cfg: Config, fe, T_consumer, shared_for_tag: dict[str, str]) -> None:
     """Populate fe.simulation_data by collecting own data for non-shared
     phases and injecting source's data for shared phases.
 
@@ -186,7 +187,7 @@ def _collect_with_sharing(fe, T_consumer, shared_for_tag: dict[str, str]) -> Non
     for phase, orig in saved_orders.items():
         fe.orders[phase] = orig
 
-    P = paths()
+    P = paths(cfg)
     for phase, src_tag in shared_for_tag.items():
         src_cache = P.tag(src_tag).windows_dir / 'APR_simulation_data.json'
         if not src_cache.exists():
@@ -207,9 +208,9 @@ def _collect_with_sharing(fe, T_consumer, shared_for_tag: dict[str, str]) -> Non
     fe.save_data(str(merged_path), overwrite=False)
 
 
-def _compute_per_tag(tag: str, method: str = 'ti-block') -> dict:
+def _compute_per_tag(cfg: Config, tag: str, method: str = 'ti-block') -> dict:
     """Run paprika fe_calc + extract per-window breakdown."""
-    P = paths()
+    P = paths(cfg)
     T = P.tag(tag)
     if not T.guest_restraints_json.exists():
         raise RuntimeError(f'[{tag}] guest_restraints.json missing — run init')
@@ -223,22 +224,22 @@ def _compute_per_tag(tag: str, method: str = 'ti-block') -> dict:
     # the windows were actually simulated at. The setter also updates β = 1/kT, so
     # this fixes both the MBAR/TI estimators and `compute_ref_state_work` — and it
     # brings them in line with the Boltzmann orientation-averaging further down,
-    # which already used C.temperature_K. Effect at 300 vs 298.15 K is ~0.035
+    # which already used cfg.temperature_K. Effect at 300 vs 298.15 K is ~0.035
     # kcal/mol on the reference term and ~0.6% on β (~0.1 kcal/mol overall), so
     # numbers computed before this change are shifted by about that much.
-    fe.temperature  = float(C.temperature_K)
+    fe.temperature  = float(cfg.temperature_K)
     fe.topology     = 'system.pdb'
     fe.trajectory   = 'production*.dcd'
     fe.path         = str(T.windows_dir)
     fe.restraint_list = all_restraints
 
     cache = T.windows_dir / 'APR_simulation_data.json'
-    shared_for_tag = _shared_phases_for(tag)
+    shared_for_tag = _shared_phases_for(cfg, tag)
 
     if shared_for_tag:
         # Some phases come from another tag; collect own + inject source.
         # Always rebuilds the merged cache to stay in sync with config.
-        _collect_with_sharing(fe, T, shared_for_tag)
+        _collect_with_sharing(cfg, fe, T, shared_for_tag)
     elif cache.exists() and not _cache_is_stale(cache, T, tag):
         fe.collect_data_from_json(str(cache))
     else:
@@ -472,7 +473,8 @@ def _flag_suspicious_tags(per_tag: dict[str, dict],
     return flagged
 
 
-def _orientation_averaged(per_tag: dict[str, dict], n_mc: int = 10000,
+def _orientation_averaged(per_tag: dict[str, dict], temperature_K: float,
+                          n_mc: int = 10000,
                           flagged: dict[str, str] | None = None) -> dict:
     """Combine per-tag ΔG values with pose-sum / path-average Boltzmann formula.
 
@@ -495,7 +497,7 @@ def _orientation_averaged(per_tag: dict[str, dict], n_mc: int = 10000,
     kept = [t for t in per_tag if t not in flagged]
     fes  = np.array([per_tag[t]['fe_bind'] for t in kept])
     sems = np.array([per_tag[t]['sem']     for t in kept])
-    kT   = KB * float(C.temperature_K)
+    kT   = KB * float(temperature_K)
 
     # Group by first character (pose identifier)
     pose_groups: dict[str, list[int]] = defaultdict(list)
@@ -560,7 +562,7 @@ def _write_summary(per_tag: dict, combined: dict | None,
         src = shared_applied.get(tag, {}).get(phase)
         return f'←{src}' if src else ''
     L = []
-    L.append('=== apr_cd analysis summary ===')
+    L.append('=== APR analysis summary ===')
     L.append('')
     L.append('Per-tag binding free energies (kcal/mol):')
     L.append(f'  {"tag":<6} {"ΔG":>8} ± {"SEM":<6}   '
@@ -615,14 +617,14 @@ def _write_summary(per_tag: dict, combined: dict | None,
 
 # ── Stage entry ──────────────────────────────────────────────────────────────
 
-def _order_tags_sources_first(tags: list[str]) -> list[str]:
+def _order_tags_sources_first(cfg: Config, tags: list[str]) -> list[str]:
     """Sort tags so each consumer comes after its sources (per share_phases).
 
     Required so consumer analyses can read their source's
     APR_simulation_data.json (built during the source's analysis pass).
     """
     deps: dict[str, set[str]] = {}
-    for phase, mapping in (getattr(C, 'share_phases', None) or {}).items():
+    for phase, mapping in (getattr(cfg, 'share_phases', None) or {}).items():
         for consumer, source in mapping.items():
             if consumer in tags and source in tags and consumer != source:
                 deps.setdefault(consumer, set()).add(source)
@@ -641,13 +643,13 @@ def _order_tags_sources_first(tags: list[str]) -> list[str]:
     return ordered
 
 
-def stage_analysis(args) -> None:
-    P = paths()
+def stage_analysis(cfg: Config, args) -> None:
+    P = paths(cfg)
     per_tag: dict[str, dict] = {}
-    args.tags = _order_tags_sources_first(args.tags)
+    args.tags = _order_tags_sources_first(cfg, args.tags)
     for tag in args.tags:
         try:
-            data = _compute_per_tag(tag)
+            data = _compute_per_tag(cfg, tag)
             per_tag[tag] = data
             r = data
             logger.info(f'[{tag}] ΔG = {r["fe_bind"]:7.2f} ± {r["sem"]:.2f} kcal/mol  '
@@ -666,7 +668,7 @@ def stage_analysis(args) -> None:
     # Apply phase-sharing before flagging — consumer's flag should reflect
     # the post-shared numbers (e.g., shared release won't be tag-dependent
     # anymore).
-    shared_applied = _apply_phase_sharing(per_tag, getattr(C, 'share_phases', {}) or {})
+    shared_applied = _apply_phase_sharing(per_tag, getattr(cfg, 'share_phases', {}) or {})
     for consumer, m in shared_applied.items():
         for phase, source in m.items():
             logger.info(f'[{consumer}] {phase} substituted from {source}')
@@ -677,14 +679,15 @@ def stage_analysis(args) -> None:
 
     # By default, flagged tags are warnings only and remain in the average;
     # only exclude when explicitly enabled (see Config.exclude_flagged_tags).
-    excluded = flagged if getattr(C, 'exclude_flagged_tags', False) else {}
+    excluded = flagged if getattr(cfg, 'exclude_flagged_tags', False) else {}
     if flagged and not excluded:
         logger.warning('flagged tags retained in orientation average '
                         '(exclude_flagged_tags=False)')
 
     combined = None
     if len(per_tag) >= 2:
-        combined = _orientation_averaged(per_tag, flagged=excluded)
+        combined = _orientation_averaged(per_tag, cfg.temperature_K,
+                                         flagged=excluded)
 
     out_json = P.root / 'analysis.json'
     out_json.write_text(json.dumps({

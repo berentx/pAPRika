@@ -21,13 +21,14 @@ import parmed as pmd
 
 from paprika.restraints.openmm import apply_positional_restraints
 
-from _config import C, paths, timestep_ps
+from .config import Config
+from .paths import paths
 
 
 logger = logging.getLogger('equil')
 
 
-def _heavy_guest_indices(struct: pmd.Structure) -> list[int]:
+def _heavy_guest_indices(cfg: Config, struct: pmd.Structure) -> list[int]:
     # Restrain only the GUEST heavy atoms during shared equilibration — this
     # holds the guest in its bound pose while letting the HOST (αCD) relax
     # freely. Previously host+guest were both restrained ("relax solvent
@@ -35,7 +36,7 @@ def _heavy_guest_indices(struct: pmd.Structure) -> list[int]:
     # the attach ΔG vs the validated paprika reference (which never
     # positionally restrains the host).
     return [i for i, a in enumerate(struct.atoms)
-            if a.residue.name == C.guest_resname
+            if a.residue.name == cfg.guest_resname
             and a.atomic_number > 1]
 
 
@@ -56,8 +57,8 @@ def _make_positional_restraint(positions_nm: np.ndarray,
     return f
 
 
-def stage_equil(tag: str, gpu_index: str = '0') -> None:
-    P = paths()
+def stage_equil(cfg: Config, tag: str, gpu_index: str = '0') -> None:
+    P = paths(cfg)
     T = P.tag(tag)
     if T.equil_pdb.exists() and T.equil_rst7.exists():
         logger.info(f'[{tag}] equil exists, skipping')
@@ -82,14 +83,14 @@ def stage_equil(tag: str, gpu_index: str = '0') -> None:
 
     # Positional restraints on the GUEST heavy atoms only — host (αCD) and
     # solvent relax freely (see _heavy_guest_indices).
-    heavy = _heavy_guest_indices(struct)
+    heavy = _heavy_guest_indices(cfg, struct)
     pos_force = _make_positional_restraint(
-        positions_nm, heavy, C.equil_restraint_k)
+        positions_nm, heavy, cfg.equil_restraint_k)
     pos_force.setForceGroup(14)
     system.addForce(pos_force)
 
-    temp = float(C.temperature_K) * unit.kelvin
-    dt_ps = timestep_ps()
+    temp = float(cfg.temperature_K) * unit.kelvin
+    dt_ps = cfg.timestep_ps()
 
     integrator = openmm.LangevinMiddleIntegrator(
         temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds)
@@ -101,25 +102,25 @@ def stage_equil(tag: str, gpu_index: str = '0') -> None:
     if inpcrd.boxVectors is not None:
         sim.context.setPeriodicBoxVectors(*inpcrd.boxVectors)
 
-    logger.info(f'[{tag}]   minimize ({C.equil_minimize_iter} iter)…')
-    sim.minimizeEnergy(maxIterations=C.equil_minimize_iter)
+    logger.info(f'[{tag}]   minimize ({cfg.equil_minimize_iter} iter)…')
+    sim.minimizeEnergy(maxIterations=cfg.equil_minimize_iter)
     sim.context.setVelocitiesToTemperature(temp)
 
-    nvt_steps = max(100, int(C.equil_nvt_ps / dt_ps))
-    npt_steps = max(100, int(C.equil_npt_ps / dt_ps))
+    nvt_steps = max(100, int(cfg.equil_nvt_ps / dt_ps))
+    npt_steps = max(100, int(cfg.equil_npt_ps / dt_ps))
 
     sim.reporters.append(app.StateDataReporter(
         sys.stdout, max(500, nvt_steps // 20),
         step=True, potentialEnergy=True, temperature=True,
         volume=True, density=True, speed=True))
 
-    logger.info(f'[{tag}]   NVT-restrained {C.equil_nvt_ps} ps ({nvt_steps} steps)')
+    logger.info(f'[{tag}]   NVT-restrained {cfg.equil_nvt_ps} ps ({nvt_steps} steps)')
     sim.step(nvt_steps)
 
     barostat = openmm.MonteCarloBarostat(1.0 * unit.atmosphere, temp, 25)
     system.addForce(barostat)
     sim.context.reinitialize(preserveState=True)
-    logger.info(f'[{tag}]   NPT-restrained {C.equil_npt_ps} ps ({npt_steps} steps)')
+    logger.info(f'[{tag}]   NPT-restrained {cfg.equil_npt_ps} ps ({npt_steps} steps)')
     sim.step(npt_steps)
 
     state = sim.context.getState(getPositions=True, getVelocities=True,

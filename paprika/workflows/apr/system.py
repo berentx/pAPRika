@@ -2,7 +2,7 @@
 Stage: build per-window OpenMM system.xml files.
 
 For each (tag, window) load the shared solvated.prmtop + the per-window
-system.pdb (snapshot from SMD for pull windows; equil-pdb for attach;
+system.pdb (translation-seeded snapshot for pull windows; equil-pdb for attach;
 last-pull for release). Apply phase-and-window-aware DAT restraints via
 paprika's apply_dat_restraint, plus positional restraints on dummies.
 Serialize to <tag>/windows/<w>/system.xml.
@@ -25,8 +25,9 @@ from paprika.restraints.openmm import apply_positional_restraints, apply_dat_res
 from paprika.restraints.amber import amber_restraint_line
 from paprika.restraints.utils import parse_window
 
-from _config import C, paths
-from restraints import setup_guest_wall_restraints
+from .config import Config
+from .paths import paths
+from .restraints import setup_guest_wall_restraints
 
 
 logger = logging.getLogger('system')
@@ -75,19 +76,19 @@ def _build_window_system(prmtop_path: Path, pdb_path: Path,
     out_xml.write_text(openmm.XmlSerializer.serialize(system))
 
 
-def stage_build_systems(tag: str) -> None:
+def stage_build_systems(cfg: Config, tag: str) -> None:
     """Build system.xml for every window of `tag`. Idempotent."""
-    P = paths()
+    P = paths(cfg)
     T = P.tag(tag)
 
     if not T.restraints_json.exists():
-        raise RuntimeError(f'[{tag}] restraints not yet built; run smd first')
+        raise RuntimeError(f'[{tag}] restraints not yet built; run init first')
 
     all_restraints = load_restraints(filepath=str(T.restraints_json))
     host_restraints  = load_restraints(filepath=str(T.host_restraints_json))
     guest_restraints = load_restraints(filepath=str(T.guest_restraints_json))
     # Static restraints = all − host − guest. Order in restraints.json matches
-    # the (static, host, guest) save order from smd.py.
+    # the (static, host, guest) save order from windows.py.
     n_g = len(guest_restraints)
     n_h = len(host_restraints)
     static_restraints = all_restraints[: len(all_restraints) - n_g - n_h]
@@ -96,7 +97,7 @@ def stage_build_systems(tag: str) -> None:
     logger.info(f'[{tag}] building {len(window_list)} window system.xml files')
 
     # Optional attach-only (host_COM ↔ G1) upper-walls restraint. Built
-    # here (not in smd.py) so it never enters the SMD pull setup. Uses the
+    # here (not in windows.py) so it never enters the pull-window setup. Uses the
     # host residue mask for group1 (→ pAPRika auto-promotes to centroid)
     # and the G1 mask from the first guest restraint, which is the D1↔G1
     # distance restraint by construction.
@@ -105,9 +106,9 @@ def stage_build_systems(tag: str) -> None:
     logger.info(f'[{tag}] system.xml topology: {active_top.name}')
 
     wall_restraints = []
-    if C.wall_enabled:
+    if cfg.wall_enabled:
         n_attach = len([w for w in window_list if w.startswith('a')])
-        host_mask = f':{C.host_resname}'
+        host_mask = f':{cfg.host_resname}'
         g1_mask = guest_restraints[0].mask2
         import parmed as pmd
         struct = pmd.load_file(str(active_top), str(active_rst7))
@@ -116,14 +117,14 @@ def stage_build_systems(tag: str) -> None:
             windows=[n_attach, len([w for w in window_list if w.startswith('p')]),
                       len([w for w in window_list if w.startswith('r')])],
             attach_fractions=[1.0] * n_attach,    # constant full force
-            r_wall=C.wall_distance_ang,
-            k_wall=C.wall_k)
-        logger.info(f'[{tag}] wall: host_COM↔G1 upper_walls r={C.wall_distance_ang:.1f} Å '
-                    f'k={C.wall_k:.1f} kcal/mol/Å² (attach windows only, λ-independent)')
+            r_wall=cfg.wall_distance_ang,
+            k_wall=cfg.wall_k)
+        logger.info(f'[{tag}] wall: host_COM↔G1 upper_walls r={cfg.wall_distance_ang:.1f} Å '
+                    f'k={cfg.wall_k:.1f} kcal/mol/Å² (attach windows only, λ-independent)')
 
     n_built = 0
     for w in window_list:
-        if w.startswith('r') and not (C.h1 and C.h2 and C.h3):
+        if w.startswith('r') and not (cfg.h1 and cfg.h2 and cfg.h3):
             logger.info(f'[{tag}] skipping system.xml for {w} '
                         f'(no host restraints — release contributes 0)')
             continue
@@ -134,8 +135,8 @@ def stage_build_systems(tag: str) -> None:
             continue
         pdb = d / 'system.pdb'
         if not pdb.exists():
-            raise RuntimeError(f'[{tag}] window {w}: no system.pdb (smd '
-                               f'extraction missing?)')
+            raise RuntimeError(f'[{tag}] window {w}: no system.pdb (window '
+                               f'seeding missing?)')
         # disang.rest carries wall too (only matters for attach windows).
         all_for_disang = all_restraints + (wall_restraints if w.startswith('a')
                                            else [])
