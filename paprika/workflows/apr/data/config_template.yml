@@ -85,6 +85,9 @@ equil_restraint_k: 5.0       # guest heavy-atom positional restraint (kcal/mol/Ã
 # --- Production ---------------------------------------------------------------
 use_hmr: true                # hydrogen mass repartitioning â†’ 4 fs (else 2 fs)
 temperature_K: 300.0
+ns_attach: 10.0              # production per window (ns), by phase; used by
+ns_pull: 10.0                # `run` unless --ns is given on the command line
+ns_release: 2.0              # (release exists only with host_conformational)
 window_equil_ps: 500.0       # per-window restrained equilibration (ps, 2 fs)
 checkpoint_ps: 1000.0        # production checkpoint interval (ps)
 platform: CUDA               # CUDA | OpenCL | CPU | Reference

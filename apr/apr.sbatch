@@ -11,10 +11,11 @@ set -euo pipefail
 source ~/miniconda3/etc/profile.d/conda.sh
 conda activate beren
 
-NS=${NS:-10}
 GPUS=${GPUS:-0,1}
 
+# Production length per phase comes from ns_attach / ns_pull / ns_release in
+# config.yml; add --ns N to `run` to override it for every selected window.
 # Every stage exits non-zero if any tag/window fails, so the job stops there.
 python -m paprika.workflows.apr.cli init --gpu "$GPUS"
-python -m paprika.workflows.apr.cli run --ns "$NS" --gpu "$GPUS"
+python -m paprika.workflows.apr.cli run --gpu "$GPUS"
 python -m paprika.workflows.apr.cli analysis

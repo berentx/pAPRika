@@ -120,6 +120,12 @@ class Config:
     # via `timestep_ps()` — don't set it manually.
     use_hmr: bool = True
     temperature_K: float = 300.0
+    # Production length per window (ns), by phase. `run` uses these unless
+    # `--ns` is given. Release only measures the cost of restraining the free
+    # host, so it is short by default.
+    ns_attach: float = 10.0
+    ns_pull: float = 10.0
+    ns_release: float = 2.0
     # Per-window restrained equilibration before production (ps, 2 fs step).
     window_equil_ps: float = 500.0
     # Production checkpoint interval (ps). The checkpoint records how many
@@ -261,6 +267,10 @@ class Config:
                 "host_fc_flat_width > 0 is not supported (flat-bottom host "
                 "dihedral restraints are not implemented correctly); use 0"
             )
+        for k in ("ns_attach", "ns_pull", "ns_release"):
+            v = getattr(self, k)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not v > 0:
+                errors.append(f"{k} must be a positive number of ns")
         if not isinstance(self.host_conformational, bool):
             errors.append("host_conformational must be true or false")
         elif self.host_conformational and not self.host_fc > 0:
@@ -333,6 +343,13 @@ class Config:
         if self.pull_schedule:
             return float(self.pull_distances()[-1])
         return float(self.r1)
+
+    def phase_ns(self, window: str) -> float:
+        """Configured production length (ns) for a window name (a###/p###/r###)."""
+        key = {"a": "ns_attach", "p": "ns_pull", "r": "ns_release"}.get(window[:1])
+        if key is None:
+            raise ValueError(f"cannot tell the phase of window {window!r}")
+        return float(getattr(self, key))
 
     def has_host_conformational(self) -> bool:
         """THE gate for host conformational restraints and release windows:

@@ -193,5 +193,51 @@ def test_enumerate_unknown_window_is_an_error(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     (tmp_path / "single" / "windows" / "a000").mkdir(parents=True)
     cfg = Config(tags=["single"], **ANCHORS)
-    with pytest.raises(RuntimeError, match="not found"):
+    with pytest.raises(RuntimeError, match="matched nothing"):
         run._enumerate_jobs(cfg, ["single"], "p123", 1.0)
+
+
+def _windows(tmp_path, names):
+    for w in names:
+        d = tmp_path / "single" / "windows" / w
+        d.mkdir(parents=True)
+        (d / "system.xml").write_text("<System/>")
+
+
+def test_per_phase_ns_is_the_default_and_ns_overrides(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _windows(tmp_path, ["a000", "p000", "r001"])
+    cfg = Config(
+        tags=["single"],
+        host_conformational=True,
+        ns_attach=3.0,
+        ns_pull=4.0,
+        ns_release=0.5,
+        **ANCHORS,
+    )
+    jobs = run._enumerate_jobs(cfg, ["single"], "all", None)
+    assert {w: ns for _, w, ns in jobs} == {"a000": 3.0, "p000": 4.0, "r001": 0.5}
+    jobs = run._enumerate_jobs(cfg, ["single"], "all", 7.0)
+    assert {ns for _, _, ns in jobs} == {7.0}
+
+
+@pytest.mark.parametrize("bad", [0, -1.0, "long", True])
+def test_per_phase_ns_must_be_positive(bad):
+    with pytest.raises(ConfigError, match="ns_release"):
+        Config(ns_release=bad, **ANCHORS).validate()
+
+
+def test_window_patterns_and_lists(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _windows(tmp_path, ["a000", "a001", "p000", "p001", "p010"])
+    cfg = Config(tags=["single"], **ANCHORS)
+
+    def sel(f):
+        return sorted(w for _, w, _ in run._enumerate_jobs(cfg, ["single"], f, 1.0))
+
+    assert sel("p*") == ["p000", "p001", "p010"]
+    assert sel("a001, p01?") == ["a001", "p010"]
+    assert sel("p000,p000") == ["p000"]
+    # every listed name / pattern must match something
+    with pytest.raises(RuntimeError, match=r"\['r\*'\]"):
+        sel("p000,r*")

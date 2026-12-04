@@ -9,6 +9,7 @@ production.{pdb,rst,dcd,log}}. Idempotent — skips if production.pdb exists.
 
 from __future__ import annotations
 
+import fnmatch
 import io
 import json
 import logging
@@ -584,10 +585,28 @@ def run_window(cfg: Config, tag: str, window: str, ns: float, gpu_index: str) ->
 # ── Stage entry ──────────────────────────────────────────────────────────────
 
 
-def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float):
+def _window_patterns(window_filter: str) -> list[str] | None:
+    """None for "all", else the comma-separated names / fnmatch patterns."""
+    if window_filter == "all":
+        return None
+    pats = [p.strip() for p in window_filter.split(",") if p.strip()]
+    if not pats:
+        raise RuntimeError(f"empty --window selection {window_filter!r}")
+    return pats
+
+
+def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float | None):
+    """(tag, window, ns) for every selected window not yet at its target.
+
+    `window_filter` is "all" or a comma list of window names / shell-style
+    patterns. `ns` None means each window's configured per-phase length
+    (cfg.ns_attach / ns_pull / ns_release); a number applies to every
+    selected window.
+    """
     P = paths(cfg)
     jobs = []
-    matched = set()
+    patterns = _window_patterns(window_filter)
+    used = set()
     for tag in tags:
         T = P.tag(tag)
         if not T.windows_dir.exists():
@@ -596,14 +615,17 @@ def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float)
             if not d.is_dir():
                 continue
             w = d.name
-            if window_filter != "all" and w != window_filter:
-                continue
-            matched.add(w)
+            if patterns is not None:
+                hits = [p for p in patterns if fnmatch.fnmatchcase(w, p)]
+                if not hits:
+                    continue
+                used.update(hits)
             if not (d / "system.xml").exists():
-                if window_filter != "all":
+                if patterns is not None and w in patterns:
                     raise RuntimeError(f"[{tag}/{w}] system.xml missing — run init")
                 continue
-            if _production_complete(d, ns):
+            w_ns = cfg.phase_ns(w) if ns is None else float(ns)
+            if _production_complete(d, w_ns):
                 continue
             if w.startswith("r") and not cfg.has_host_conformational():
                 logger.info(
@@ -617,9 +639,10 @@ def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float)
                     f"[{tag}/{w}] phase shared from {source}; " f"not dispatching"
                 )
                 continue
-            jobs.append((tag, w, ns))
-    if window_filter != "all" and window_filter not in matched:
-        raise RuntimeError(f"window {window_filter!r} not found in tags {tags}")
+            jobs.append((tag, w, w_ns))
+    unused = [p for p in (patterns or []) if p not in used]
+    if unused:
+        raise RuntimeError(f"window selection {unused} matched nothing in tags {tags}")
     return jobs
 
 

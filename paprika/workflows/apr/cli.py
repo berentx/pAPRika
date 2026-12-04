@@ -100,14 +100,17 @@ def main(argv=None):
     )
     p_run.add_argument("--tag", default="all")
     p_run.add_argument(
-        "--window", default="all", help='single window name (e.g., p005) or "all"'
+        "--window",
+        default="all",
+        help='"all", or a comma list of window names / shell-style patterns, '
+        "e.g. p005 or 'r*' or 'p010,p011,a00?'",
     )
     p_run.add_argument(
         "--ns",
         type=float,
-        default=10.0,
-        help="ns of production per window (default: 10, "
-        "matches slochower SMIRNOFF arm)",
+        default=None,
+        help="total ns of production for every selected window. Default: the "
+        "per-phase ns_attach / ns_pull / ns_release from the config",
     )
     p_run.add_argument("--gpu", help="comma list of GPU indices")
     p_run.add_argument("--mps-per-gpu", type=int)
