@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 
 import numpy as np
 from rdkit import Chem
@@ -92,13 +93,13 @@ def antechamber(input, format, output_path, pl=-1, overwrite=False):
             cmd += ['-nc', f'{charge:d}']
         print(cmd)
 
-        os.system(' '.join(cmd))
+        subprocess.run(cmd)
         assert Path(output_mol2).exists()
 
     if not Path(output_frcmod).exists() or overwrite:
         cmd = ['parmchk2', '-i', str(output_mol2), '-f', 'mol2', '-o', str(output_frcmod),
                '-s', 'gaff2']
-        os.system(' '.join(cmd))
+        subprocess.run(cmd)
         assert Path(output_frcmod).exists()
 
     os.chdir(cwd)
@@ -193,6 +194,11 @@ def build(info, complex_pdb, system_path, system_top, system_rst, system_pdb, du
     has_guest = 'guest' in info
     has_complex = 'complex' in info
 
+    # tleap runs from system_path; use relative paths to avoid parens in absolute paths
+    tleap_cwd = system_path.resolve()
+    def relpath(p):
+        return os.path.relpath(str(p), tleap_cwd)
+
     system = TLeap()
     system.output_path = system_path
     system.pbc_type = None
@@ -209,49 +215,31 @@ def build(info, complex_pdb, system_path, system_top, system_rst, system_pdb, du
         host_name = info['host']['name']
         host_mol2_file = f'{host_dir}/{host_name}.{gaff}.mol2'
         host_atomnames = parse_mol2_atomnames(host_mol2_file)
-    
+
         system.template_lines += [
-            f"loadamberparams {host_dir}/{host_name}.frcmod",
-            f"MOL = loadmol2 {host_mol2_file}",
-            #f"saveamberparm MOL receptor.prmtop receptor.rst7",
+            f"loadamberparams {relpath(host_dir)}/{host_name}.frcmod",
+            f"MOL = loadmol2 {relpath(host_mol2_file)}",
         ]
         if 'host_pdb' in info['host']:
             host_pdb = Path(info['host']['host_pdb'])
             system.template_lines += [
-                f"HOST = loadpdb {str(host_pdb.resolve()).strip()}",
+                f"HOST = loadpdb {relpath(host_pdb.resolve())}",
             ]
 
     if has_guest:
         guest_dir = Path(info['guest']['par_path']).resolve()
         guest_name = info['guest']['name']
         guest_mol2_file = f'{guest_dir}/{guest_name}.{gaff}.mol2'
-        #guest_atomnames = parse_mol2_atomnames(guest_mol2_file)
 
         if info['guest']['par_path'] != 'None':
             system.template_lines += [
-                f"loadamberparams {guest_dir}/{guest_name}.frcmod",
-                f"LIG = loadmol2 {guest_mol2_file}",
-                #f"saveamberparm LIG ligand.prmtop ligand.rst7",
+                f"loadamberparams {relpath(guest_dir)}/{guest_name}.frcmod",
+                f"LIG = loadmol2 {relpath(guest_mol2_file)}",
             ]
-        #else:
-        #    guest_file = Path(info['guest']['file']).resolve()
-        #    ext = guest_file.suffix[1:]
-        #    system.template_lines += [
-        #        f"LIG = load{ext} {guest_file}",
-        #        #f"saveamberparm LIG ligand.prmtop ligand.rst7",
-        #    ]
 
     if has_complex:
-        #complex_file = Path(info['complex']['file']).resolve()
-        #ext = complex_file.suffix[1:]
-
-        ## copy complex file
-        #shutil.copy(complex_file, system_path/complex_file.name)
-        #complex_file = (system_path/complex_file.name).resolve()
-        ##rename_complex_pdb(complex_file, host_atomnames, guest_atomnames)
-
         system.template_lines += [
-            f"model = loadpdb {str(complex_pdb.resolve()).strip()}",
+            f"model = loadpdb {relpath(complex_pdb.resolve())}",
         ]
 
     else:
@@ -299,40 +287,44 @@ def solvate(info, complex_pdb, complex_dir, system_path, system_prefix, num_wate
     system.add_ions = ["Na+", n_ions, "Cl-", n_ions]
     complex_dir = Path(complex_dir).resolve()
     complex_pdb = Path(complex_pdb)
-    
+
+    # tleap runs from system_path; use relative paths to avoid parens in absolute paths
+    tleap_cwd = system_path.resolve()
+    def relpath(p):
+        return os.path.relpath(str(p), tleap_cwd)
+
     system.template_lines = [
         "source leaprc.gaff2",
         "source leaprc.lipid21",
         "set default PBRadii mbondi2",
-        #"source leaprc.water.tip3p",
     ]
 
     if 'host' in info:
         host_dir = Path(info['host']['par_path']).resolve()
         host_name = info['host']['name']
         system.template_lines += [
-            f"loadamberparams {host_dir}/{host_name}.frcmod",
-            f"MOL = loadmol2 {host_dir}/{host_name}.gaff2.mol2",
+            f"loadamberparams {relpath(host_dir)}/{host_name}.frcmod",
+            f"MOL = loadmol2 {relpath(host_dir)}/{host_name}.gaff2.mol2",
         ]
 
     if 'guest' in info and info['guest']['par_path'] != 'None':
         guest_dir = Path(info['guest']['par_path']).resolve()
         guest_name = info['guest']['name']
         system.template_lines += [
-            f"loadamberparams {guest_dir}/{guest_name}.frcmod",
-            f"LIG = loadmol2 {guest_dir}/{guest_name}.gaff2.mol2",
+            f"loadamberparams {relpath(guest_dir)}/{guest_name}.frcmod",
+            f"LIG = loadmol2 {relpath(guest_dir)}/{guest_name}.gaff2.mol2",
         ]
 
     if dummy:
         system.template_lines += [
-            f"loadamberparams {complex_dir}/dummy.frcmod",
-            f"DM1 = loadmol2 {complex_dir}/dm1.mol2",
-            f"DM2 = loadmol2 {complex_dir}/dm2.mol2",
-            f"DM3 = loadmol2 {complex_dir}/dm3.mol2",
+            f"loadamberparams {relpath(complex_dir)}/dummy.frcmod",
+            f"DM1 = loadmol2 {relpath(complex_dir)}/dm1.mol2",
+            f"DM2 = loadmol2 {relpath(complex_dir)}/dm2.mol2",
+            f"DM3 = loadmol2 {relpath(complex_dir)}/dm3.mol2",
         ]
 
     system.template_lines += [
-        f"model = loadpdb {str(complex_pdb.resolve()).strip()}",
+        f"model = loadpdb {relpath(complex_pdb.resolve())}",
         "check model",
     ]
 
@@ -375,6 +367,8 @@ def match_host_atomnames(host, guest, complex, matched_complex_pdb, gaff='gaff2'
     for mol in mols:
         ps = MCSParameters()
         host_mcs = FindMCS([host_m, mol], completeRingsOnly=True)
+        if host_mcs.queryMol is None:
+            host_mcs = FindMCS([host_m, mol])
         guest_mcs = FindMCS([guest_m, mol])
 
         host_aids = host_m.GetSubstructMatch(host_mcs.queryMol)
