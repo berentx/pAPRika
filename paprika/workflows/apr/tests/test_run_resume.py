@@ -127,6 +127,28 @@ def test_interrupted_extension_truncates_to_checkpoint(window, cfg):
     assert _mdtraj_frames(window / "production.dcd", window / "minimized.pdb") == 8
 
 
+def test_partial_frame_after_checkpoint_is_dropped(window, cfg):
+    """OpenMM bumps the DCD header's frame count BEFORE writing the frame, so
+    a crash mid-frame leaves header = N+1 with only N complete frames plus a
+    partial record. Resuming must drop the partial record and fix the header,
+    or the append lands after garbage."""
+    import struct
+
+    run._run_production(cfg, window, 0.05, None)
+    dcd = window / "production.dcd"
+    with open(dcd, "r+b") as f:
+        f.seek(8)
+        f.write(struct.pack("<i", 6))
+        f.seek(0, 2)
+        f.write(b"\x00" * 10)
+    assert dcd_frame_count(dcd) == 5
+    run._run_production(cfg, window, 0.07, None)
+    assert dcd_frame_count(dcd) == 7
+    assert _mdtraj_frames(dcd, window / "minimized.pdb") == 7
+    xyz = __import__("mdtraj").load(str(dcd), top=str(window / "minimized.pdb")).xyz
+    assert np.abs(xyz).max() < 1.0  # no garbage frame (well keeps atoms near 0)
+
+
 def test_orphan_dcd_without_checkpoint_restarts(window, cfg):
     run._run_production(cfg, window, 0.02, None)
     (window / run.CHECKPOINT).unlink()

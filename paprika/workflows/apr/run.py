@@ -484,7 +484,10 @@ def _production_pass(
                 f"[{window_dir.name}] truncating production.dcd from "
                 f"{dcd_frame_count(dcd)} to checkpointed {frames} frames"
             )
-            truncate_dcd(dcd, frames)
+        # Always reconcile, even when the complete-frame count already matches:
+        # OpenMM bumps the header before writing a frame, so a crash mid-frame
+        # leaves header = N+1 plus a partial record that an append would follow.
+        truncate_dcd(dcd, frames)
         sim.context.setState(openmm.XmlSerializer.deserialize(state_xml))
         logger.info(
             f"[{window_dir.name}] extending production "
