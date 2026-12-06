@@ -241,3 +241,58 @@ def test_window_patterns_and_lists(tmp_path, monkeypatch):
     # every listed name / pattern must match something
     with pytest.raises(RuntimeError, match=r"\['r\*'\]"):
         sel("p000,r*")
+
+
+# ── geometry / restraint keys ────────────────────────────────────────────────
+
+
+def test_geometry_restraint_defaults():
+    c = Config()
+    assert c.host_axis == "principal"
+    assert c.k_host_angle == 250.0
+    assert c.k_angle == 100.0 and c.k_beta == 25.0
+    assert c.beta_target == "auto" and c.beta_target_value() == "auto"
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("auto", "auto"),
+        ("AUTO", "auto"),
+        ("none", None),
+        (None, None),
+        (150, 150.0),
+        (180.0, 180.0),
+    ],
+)
+def test_beta_target_accepted(tmp_path, value, expected):
+    cfg = load_config(_write(tmp_path, {**ANCHORS, "beta_target": value}))
+    assert cfg.beta_target_value() == expected
+
+
+@pytest.mark.parametrize(
+    "extra, msg",
+    [
+        ({"host_axis": "z"}, "host_axis"),
+        ({"k_host_angle": 0}, "k_host_angle"),
+        ({"k_host_angle": -5.0}, "k_host_angle"),
+        ({"k_beta": 0.0}, "k_beta"),
+        ({"k_beta": True}, "k_beta"),
+        ({"k_beta": "25"}, "k_beta"),
+        ({"beta_target": True}, "beta_target"),
+        ({"beta_target": 0}, "beta_target"),
+        ({"beta_target": 181.0}, "beta_target"),
+        ({"beta_target": -10}, "beta_target"),
+        ({"beta_target": ".nan"}, "beta_target"),
+        ({"beta_target": "fixed"}, "beta_target"),
+        ({"beta_target": [180]}, "beta_target"),
+    ],
+)
+def test_rejected_geometry_options(tmp_path, extra, msg):
+    with pytest.raises(ConfigError, match=msg):
+        load_config(_write(tmp_path, {**ANCHORS, **extra}))
+
+
+def test_beta_target_nan_rejected():
+    with pytest.raises(ConfigError, match="beta_target"):
+        Config(**ANCHORS, beta_target=float("nan")).validate()

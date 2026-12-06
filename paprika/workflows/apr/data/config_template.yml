@@ -61,8 +61,16 @@ pull_schedule: null
 
 # --- Force constants ----------------------------------------------------------
 k_dist: 6.0                  # D1↔G1 distance (kcal/mol/Å²)
-k_angle: 100.0               # guest angles (kcal/mol/rad²)
+k_angle: 100.0               # D2-D1-G1 angle θ, sets the pull axis (kcal/mol/rad²)
+k_beta: 25.0                 # D1-G1-G2 angle β, guest orientation (kcal/mol/rad²)
+# β target, constant across attach/pull/release: auto (measured in the aligned
+# build pose; >= 170° snaps to 180°) | an angle in (0, 180] degrees | none
+# (no β restraint).
+beta_target: auto
 k_host_static: 20.0          # D1↔H1 host-anchor distance (kcal/mol/Å²)
+k_host_angle: 250.0          # the 5 static host angle/dihedral restraints that
+                             # hold the host orientation (kcal/mol/rad²); also
+                             # applied during the shared equilibration
 host_conformational: false   # true = restrain the host's glycosidic dihedrals:
                              # on during attach, held through pull, removed in
                              # an added release phase. Off = no release phase.
@@ -72,6 +80,10 @@ host_fc_flat_width: 0.0      # must be 0 (flat-bottom not supported)
 
 # --- Geometry / solvation -----------------------------------------------------
 d0_ang: 6.0                  # |z| offset of dummy D1 from G1 (Å)
+# Build orientation: principal = host's least-variance principal axis (ring
+# normal) along +Z with g1 → g2 pointing +Z (falls back to guest for hosts
+# without a clear ring axis); guest = g1 → g2 vector along +Z (legacy).
+host_axis: principal
 implicit: false              # true: GB (HCT), no water box, no barostat
 margin_ang: 15.0             # solvent margin added to the box (Å)
 ion_conc_m: 0.01             # NaCl concentration (M)

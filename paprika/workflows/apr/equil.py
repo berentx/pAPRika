@@ -4,7 +4,9 @@ Stage: minimize + NVT + NPT equilibration of the per-tag solvated complex.
 Heavy-atom positional restraints on host + guest hold the bound state while
 solvent + ions relax around it; dummy atoms are restrained at all times by
 the standard paprika positional restraints (applied later in production
-too). Output: <tag>/equil.{pdb,rst7}.
+too), and the 6 static host-orientation restraints (same targets as in the
+windows) keep the host upright in the aligned build frame while it relaxes
+internally. Output: <tag>/equil.{pdb,rst7}.
 """
 
 from __future__ import annotations
@@ -20,18 +22,25 @@ import openmm.app as app
 import openmm.unit as unit
 import parmed as pmd
 
-from paprika.restraints.openmm import apply_positional_restraints
+from paprika.restraints.openmm import apply_dat_restraint, apply_positional_restraints
 
 from ..common.engine import (
     check_cupotential_box,
     convert_system,
     langevin_integrator,
+    minimize_energy,
     monte_carlo_barostat,
 )
 from ..common.openmm_run import make_simulation
 from .config import Config
 from .paths import paths
 from .system import create_system
+from .windows import (
+    anchor_masks,
+    build_static_restraints,
+    restraint_reference,
+    window_schedule,
+)
 
 logger = logging.getLogger("equil")
 
@@ -89,6 +98,20 @@ def _box_lengths_angles(box_vectors) -> list:
     ]
 
 
+def apply_static_restraints(cfg: Config, tag: str, system: openmm.System) -> int:
+    """Add the 6 static host-orientation restraints of `tag` — referenced to
+    the aligned build pose (solvated.rst7), exactly as the windows build them
+    — to `system` (force group 10, attach window 0, where they are at full
+    force like in every window). Returns the number applied."""
+    structure = restraint_reference(cfg, tag)
+    masks = anchor_masks(cfg, tag, structure)
+    windows, _, _ = window_schedule(cfg)
+    static = build_static_restraints(cfg, structure, masks, windows)
+    for r in static:
+        apply_dat_restraint(system, r, "attach", 0, force_group=10)
+    return len(static)
+
+
 def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     P = paths(cfg)
     T = P.tag(tag)
@@ -117,9 +140,19 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
     pos_force.setForceGroup(14)
     system.addForce(pos_force)
 
+    # Static host-orientation restraints (as in the windows): hold the host's
+    # 6 rigid-body DOFs in the aligned build frame while it relaxes
+    # internally, so equil.rst7 (the attach start) is not randomly tilted.
+    n_static = apply_static_restraints(cfg, tag, system)
+    logger.info(
+        f"[{tag}]   {n_static} static host-orientation restraints "
+        f"(k_host_static={cfg.k_host_static}, k_host_angle={cfg.k_host_angle})"
+    )
+
     temp = float(cfg.temperature_K) * unit.kelvin
     dt_ps = cfg.timestep_ps()
 
+    stock_xml = None
     if cfg.engine == "openmm":
         integrator = openmm.LangevinMiddleIntegrator(
             temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
@@ -129,6 +162,7 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
             check_cupotential_box(
                 inpcrd.boxVectors, 0.9, fresh=True, where=f"{tag} equilibration"
             )
+        stock_xml = openmm.XmlSerializer.serialize(system)
         system = convert_system(system, cfg.engine)
         integrator = langevin_integrator(
             cfg.engine, temp, 1.0 / unit.picoseconds, dt_ps * unit.picoseconds
@@ -145,7 +179,16 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
         sim.context.setPeriodicBoxVectors(*inpcrd.boxVectors)
 
     logger.info(f"[{tag}]   minimize ({cfg.equil_minimize_iter} iter)…")
-    sim.minimizeEnergy(maxIterations=cfg.equil_minimize_iter)
+    minimize_energy(
+        sim,
+        max_iterations=cfg.equil_minimize_iter,
+        stock_system=(
+            (lambda: openmm.XmlSerializer.deserialize(stock_xml))
+            if stock_xml is not None
+            else None
+        ),
+        where=f"{tag} equilibration",
+    )
     sim.context.setVelocitiesToTemperature(temp)
 
     nvt_steps = max(100, int(cfg.equil_nvt_ps / dt_ps))

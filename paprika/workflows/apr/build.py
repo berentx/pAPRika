@@ -1,11 +1,13 @@
 """
-Stage: per-tag vacuum complex with z-aligned guest, optional guest flip,
+Stage: per-tag vacuum complex oriented along Z, optional guest flip,
 and a 3-dummy stack pointing away from the host.
 
 Flow:
   1. tleap-build raw vacuum complex (no dummies)            → vac.{prmtop,rst7,pdb}
-  2. parmed: z-align G1↔G2 axis along Z (G1 below G2)
-  3. optional flip_guest: rotate ONLY guest 180° about x-axis at G1↔G2 midpoint
+  2. parmed: orient along Z — host principal (ring) axis along +Z with
+     cfg.g1 → cfg.g2 pointing +Z (host_axis: principal), or the g1→g2 vector
+     itself along +Z (host_axis: guest / fallback) — and recenter the host
+  3. optional flip_guest: rotate ONLY guest 180° about x-axis at the host center
   4. parmed: add D1, D2, D3 dummies at z = d0 + sign(d0)·{0, 3, 5.2}
   5. tleap-rebuild with dummies                             → apr.{prmtop,rst7,pdb}
 
@@ -56,8 +58,11 @@ def get_tag_anchors(cfg: Config, tag: str) -> tuple[str, str]:
       dd  | T    | T    | F     | (cfg.g1=tail,    cfg.g2=head)
 
     Within each pose pair {uu,ud} or {du,dd}, the guest position is
-    identical — only DM1's side flips. The angle restraint D1-G1-G2 = 180°
-    holds in every tag because G1 is always the atom adjacent to D1.
+    identical — only DM1's side flips. G1 is always the guest anchor adjacent
+    to D1, so D1-G1-G2 is near 180° when the guest axis is along Z (exactly
+    180° with host_axis: guest). With host_axis: principal the guest axis
+    may be tilted from the host axis, so the measured β (D1-G1-G2) can differ
+    from 180° and between tags; beta_target: auto measures it per tag.
     """
     flip = TAGS[tag]["flip_guest"]
     d0_pos = TAGS[tag]["d0_sign"] > 0
@@ -96,6 +101,13 @@ def leap_inputs(cfg: Config, P, dummy_dir: Path | None = None) -> LeapInputs:
 
 # ── Geometry transforms ──────────────────────────────────────────────────────
 
+# s[2]/s[1] above this → the host has no well-separated least-variance axis.
+PRINCIPAL_AXIS_MAX_RATIO = 0.75
+# |cos(host axis, g1→g2)| below this → the sign choice is nearly arbitrary.
+GUEST_AXIS_MIN_COS = 0.3
+# G1 farther than this (Å) from the host axis → warn (off-axis pull).
+G1_MAX_RADIAL_OFFSET = 1.5
+
 
 def _zalign(
     cfg: Config, structure: pmd.Structure, g1_name: str, g2_name: str
@@ -111,7 +123,7 @@ def _recenter_host_to_origin(
     """Translate the entire structure so the host's geometric center is at
     the origin.
 
-    Run once, right after `_zalign`, before any guest flips or dummy
+    Run once, right after the orientation step, before any guest flips or dummy
     placement. With the host pre-centered, the d0>0 guest flip
     (`_flip_guest_180_about_x_at_origin`) becomes a proper 180° rotation
     about the host's equatorial plane — producing u-pair / d-pair builds
@@ -133,6 +145,105 @@ def _recenter_host_to_origin(
         a.xy -= hy
         a.xz -= hz
     return (-hx, -hy, -hz)
+
+
+def _rotation_to_z(v: np.ndarray) -> np.ndarray:
+    """Rotation matrix taking unit vector `v` onto +Z (handles v ∥ ±Z)."""
+    v = np.asarray(v, dtype=float)
+    v = v / np.linalg.norm(v)
+    z = np.array([0.0, 0.0, 1.0])
+    c = float(np.dot(v, z))
+    k = np.cross(v, z)
+    sn = float(np.linalg.norm(k))
+    if sn < 1e-12:
+        if c > 0:
+            return np.identity(3)
+        return np.diag([1.0, -1.0, -1.0])  # 180° about x
+    k = k / sn
+    K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+    return np.identity(3) + sn * K + (1.0 - c) * (K @ K)
+
+
+def host_principal_axis(cfg: Config, structure: pmd.Structure):
+    """(axis, singular_values, center) of the host: the least-variance SVD
+    principal axis of the host heavy atoms (all host atoms if it has none
+    with atomic number > 1) about their geometric center. `axis` is None if
+    there are fewer than 3 atoms."""
+    host = [a for a in structure.atoms if a.residue.name == cfg.host_resname]
+    if not host:
+        raise RuntimeError(f"no host atoms found for resname {cfg.host_resname!r}")
+    heavy = [a for a in host if a.atomic_number > 1] or host
+    xyz = np.array([[a.xx, a.xy, a.xz] for a in heavy], dtype=float)
+    center = np.array([[a.xx, a.xy, a.xz] for a in host], dtype=float).mean(0)
+    if len(xyz) < 3:
+        return None, np.zeros(3), center
+    _, sv, vt = np.linalg.svd(xyz - xyz.mean(0), full_matrices=False)
+    return vt[2], sv, center
+
+
+def _principal_align(cfg: Config, structure: pmd.Structure) -> bool:
+    """Rotate the whole complex about the host geometric center so the host
+    least-variance principal axis lies along +Z, signed so cfg.g1 → cfg.g2
+    points +Z (cfg.g1 on −z, cfg.g2 on +z, preserving the tag semantics).
+    Returns False (structure untouched) when the host has no well-separated
+    ring axis; the caller then falls back to the legacy guest-axis align."""
+    axis, sv, center = host_principal_axis(cfg, structure)
+    if axis is None or sv[1] <= 0 or sv[2] / sv[1] > PRINCIPAL_AXIS_MAX_RATIO:
+        ratio = sv[2] / sv[1] if sv[1] > 0 else float("nan")
+        logger.warning(
+            f"host {cfg.host_resname!r} has no well-separated principal axis "
+            f"(s3/s2 = {ratio:.2f} > {PRINCIPAL_AXIS_MAX_RATIO}, globular or "
+            f"non-ring host): falling back to host_axis: guest (g1→g2 along Z)"
+        )
+        return False
+    g_vec = np.subtract(
+        _atom_pos(cfg, structure, cfg.g2), _atom_pos(cfg, structure, cfg.g1)
+    )
+    norm = float(np.linalg.norm(g_vec))
+    cos = float(np.dot(axis, g_vec) / norm) if norm > 0 else 0.0
+    if cos < 0:
+        axis = -axis
+    if abs(cos) < GUEST_AXIS_MIN_COS:
+        logger.warning(
+            f"guest axis {cfg.g1}→{cfg.g2} is nearly perpendicular to the host "
+            f"axis (|cos| = {abs(cos):.2f} < {GUEST_AXIS_MIN_COS}); which host "
+            f"rim counts as −z is poorly defined — check g1/g2"
+        )
+    R = _rotation_to_z(axis)
+    xyz = structure.coordinates
+    structure.coordinates = (xyz - center) @ R.T + center
+    tilt = float(np.degrees(np.arccos(np.clip(abs(cos), -1.0, 1.0))))
+    logger.info(
+        f"host principal axis → +Z (s = {sv[0]:.1f}, {sv[1]:.1f}, {sv[2]:.1f}; "
+        f"guest axis {tilt:.1f}° off the host axis)"
+    )
+    return True
+
+
+def orient_complex(cfg: Config, structure: pmd.Structure) -> pmd.Structure:
+    """Canonical (tag-independent) orientation: host principal axis along +Z
+    (host_axis: principal; falls back to the guest axis), or cfg.g1 → cfg.g2
+    along +Z (host_axis: guest); then the host center to the origin."""
+    aligned = cfg.host_axis == "principal" and _principal_align(cfg, structure)
+    if not aligned:
+        structure = _zalign(cfg, structure, cfg.g1, cfg.g2)
+    _recenter_host_to_origin(cfg, structure)
+    return structure
+
+
+def check_g1_radial_offset(g1_pos, tag: str = "") -> float:
+    """Distance (Å) of G1 from the Z axis (the host axis after orient); warn
+    above G1_MAX_RADIAL_OFFSET — the pull then starts off the host axis."""
+    off = float(np.hypot(g1_pos[0], g1_pos[1]))
+    prefix = f"[{tag}] " if tag else ""
+    if off > G1_MAX_RADIAL_OFFSET:
+        logger.warning(
+            f"{prefix}G1 is {off:.2f} Å from the host axis (> "
+            f"{G1_MAX_RADIAL_OFFSET} Å): the pull starts off-axis"
+        )
+    else:
+        logger.info(f"{prefix}G1 radial offset from the host axis: {off:.2f} Å")
+    return off
 
 
 def _atom_pos(
@@ -243,20 +354,16 @@ def stage_build(cfg: Config, tag: str, params: dict) -> None:
             prefix="vac",
         )
 
-    # 2) z-align in canonical orientation (g1→origin, g2 along +z) then
-    # recenter host to origin. Identical for all 4 tags — host orientation
-    # is the same across uu/ud/du/dd.
+    # 2) canonical orientation (host principal axis or g1→g2 along +Z, with
+    # cfg.g1 on −z) then recenter host to origin. Identical for all 4 tags —
+    # host orientation is the same across uu/ud/du/dd.
     structure = pmd.load_file(
         str(T.complex_dir / "vac.prmtop"),
         str(T.complex_dir / "vac.rst7"),
         structure=True,
     )
-    structure = _zalign(cfg, structure, cfg.g1, cfg.g2)
-    shift = _recenter_host_to_origin(cfg, structure)
-    logger.info(
-        f"[{tag}] host recentered to origin (shift Δ="
-        f"{shift[0]:+.3f}, {shift[1]:+.3f}, {shift[2]:+.3f})"
-    )
+    logger.info(f"[{tag}] orient: host_axis={cfg.host_axis}")
+    structure = orient_complex(cfg, structure)
 
     # 3) For flipped poses, rotate ONLY the guest 180° about the x-axis
     # through the HOST CENTER (origin). The host was recentered to the
@@ -283,6 +390,7 @@ def stage_build(cfg: Config, tag: str, params: dict) -> None:
         f"[{tag}] effective G1 ({g1}) at "
         f"({g1_pos[0]:+.3f}, {g1_pos[1]:+.3f}, {g1_pos[2]:+.3f})"
     )
+    check_g1_radial_offset(g1_pos, tag)
     structure = _add_dummy_stack(structure, d0, g1_pos)
 
     aligned_pdb = T.complex_dir / "aligned_with_dummy.pdb"

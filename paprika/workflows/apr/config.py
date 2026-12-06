@@ -8,9 +8,10 @@ explicitly to every stage; dispatch workers receive it as a plain dict
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Union
 
 import numpy as np
 import yaml
@@ -85,8 +86,16 @@ class Config:
 
     # Force constants
     k_dist: float = 6.0  # kcal/mol/Å² — distance pull force constant (uniform fallback)
-    k_angle: float = 100.0  # kcal/mol/rad² — guest angle restraints
+    k_angle: float = 100.0  # kcal/mol/rad² — D2-D1-G1 (θ, pull-axis) angle
+    # Guest orientation angle β = D1-G1-G2. beta_target: "auto" (measured in
+    # the aligned build pose; >= 170° snaps to 180°), a constant angle in
+    # (0, 180] degrees, or "none"/null to omit the restraint. The target is
+    # constant across attach, pull and release (never ramped).
+    k_beta: float = 25.0  # kcal/mol/rad² — D1-G1-G2 (β) angle
+    beta_target: Optional[Union[str, float]] = "auto"
     k_host_static: float = 20.0  # kcal/mol/Å² — D1↔H1 host-anchor distance
+    # kcal/mol/rad² — the 5 static host angle/dihedral (orientation) restraints
+    k_host_angle: float = 250.0
     # Host conformational (glycosidic dihedral) restraints. Off by default.
     # When on they are switched on during attach, held through pull and
     # removed in the release phase, so enabling them adds release windows.
@@ -98,6 +107,12 @@ class Config:
 
     # Dummy geometry
     d0_ang: float = 6.0  # |z| of D1 from origin
+    # How the bound complex is oriented before the dummies are placed:
+    # "principal" aligns the host's least-variance principal axis (the ring
+    # normal of a macrocycle) with +Z, sign chosen so g1 → g2 points along
+    # +Z; "guest" aligns the g1 → g2 vector with +Z (legacy). "principal"
+    # falls back to "guest" for hosts without a well-separated ring axis.
+    host_axis: str = "principal"
 
     # Solvation. implicit: true → no water box / ions / barostat; systems use
     # GB (HCT) with no cutoff, as the old apr/ --implicit. In implicit mode
@@ -294,12 +309,29 @@ class Config:
             errors.append("host_conformational must be true or false")
         elif self.host_conformational and not self.host_fc > 0:
             errors.append("host_conformational: true needs host_fc > 0")
+        if self.host_axis not in HOST_AXES:
+            errors.append(f"host_axis {self.host_axis!r} not in {list(HOST_AXES)}")
+        for k in ("k_beta", "k_host_angle", "k_angle"):
+            if not _is_positive_number(getattr(self, k)):
+                errors.append(f"{k} must be a positive number (kcal/mol/rad²)")
+        errors += self._beta_target_errors()
         errors += self._pull_schedule_errors()
         errors += self._share_phases_errors()
         errors += self._engine_errors()
         errors += self._rest2_errors()
         if errors:
             raise ConfigError("invalid config:\n  - " + "\n  - ".join(errors))
+
+    def _beta_target_errors(self) -> list[str]:
+        try:
+            normalize_beta_target(self.beta_target)
+        except ValueError as e:
+            return [str(e)]
+        return []
+
+    def beta_target_value(self) -> Union[str, float, None]:
+        """beta_target normalized: "auto", a float (degrees) or None (omit)."""
+        return normalize_beta_target(self.beta_target)
 
     def _pull_schedule_errors(self) -> list[str]:
         if not self.pull_schedule:
@@ -472,6 +504,41 @@ class Config:
 
 
 INTERNAL_FIELDS = {"config_dir"}
+HOST_AXES = ("principal", "guest")
+
+
+def _is_positive_number(v) -> bool:
+    return (
+        not isinstance(v, bool)
+        and isinstance(v, (int, float))
+        and math.isfinite(v)
+        and v > 0
+    )
+
+
+def normalize_beta_target(value) -> Union[str, float, None]:
+    """Normalize a beta_target setting to "auto", a float in (0, 180] degrees,
+    or None (no D1-G1-G2 restraint). Raises ValueError otherwise."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v == "auto":
+            return "auto"
+        if v in ("none", "null"):
+            return None
+        raise ValueError(
+            f"beta_target {value!r} must be 'auto', 'none' or an angle in "
+            f"(0, 180] degrees"
+        )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"beta_target {value!r} must be 'auto', 'none' or an angle in "
+            f"(0, 180] degrees"
+        )
+    if not (math.isfinite(value) and 0.0 < value <= 180.0):
+        raise ValueError(f"beta_target {value!r} must be an angle in (0, 180] degrees")
+    return float(value)
 
 
 class ConfigError(ValueError):

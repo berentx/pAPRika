@@ -46,7 +46,7 @@ def _structure(g1_name="G1", g2_name="G2"):
     return s
 
 
-def _guest(s, k_dist=5.0, g1="G1", g2="G2"):
+def _guest(s, k_dist=5.0, g1="G1", g2="G2", k_beta=100.0, beta_target="auto"):
     return setup_guest_restraints(
         s,
         ":DM1",
@@ -60,6 +60,8 @@ def _guest(s, k_dist=5.0, g1="G1", g2="G2"):
         release_fractions=[],
         k_dist=k_dist,
         k_angle=100.0,
+        k_beta=k_beta,
+        beta_target=beta_target,
     )
 
 
@@ -101,7 +103,7 @@ def test_distance_restraint_energy_is_k_dx2(phase, window, r, k, x0):
 
 def test_angle_restraint_energy_is_k_dtheta2():
     s = _structure()
-    angle = _guest(s)[2]  # D1-G1-G2, target 180°, k_angle 100 kcal/mol/rad²
+    angle = _guest(s)[2]  # D1-G1-G2, target 180° (auto), k_beta 100 kcal/mol/rad²
     system = openmm.System()
     for _ in range(5):
         system.addParticle(12.0)

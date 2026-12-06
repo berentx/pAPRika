@@ -68,6 +68,74 @@ def host_anchor_mask(cfg: Config, structure: pmd.Structure, name: str) -> str:
     return mask
 
 
+def window_schedule(cfg: Config):
+    """(windows, attach_fractions, release_fractions) for the config.
+
+    Release windows (and host conformational restraints) exist iff
+    cfg.has_host_conformational()."""
+    attach_fractions = [float(x) / 100 for x in cfg.attach_fractions.split()]
+    release_fractions = (
+        [float(x) / 100 for x in cfg.release_fractions.split()][::-1]
+        if cfg.has_host_conformational()
+        else []
+    )
+    windows = (
+        len(attach_fractions),
+        len(cfg.pull_distances()),
+        len(release_fractions),
+    )
+    return windows, attach_fractions, release_fractions
+
+
+def restraint_reference(cfg: Config, tag: str) -> pmd.Structure:
+    """Reference structure for the static (host orientation) and guest
+    restraints: the aligned build pose (solvated.{prmtop,rst7}), the same
+    frame the pull windows are seeded from — not the equilibrated snapshot,
+    whose random host tilt would otherwise be baked into the targets."""
+    T = paths(cfg).tag(tag)
+    return pmd.load_file(str(T.solvated_top), str(T.solvated_rst7), structure=True)
+
+
+def anchor_masks(cfg: Config, tag: str, structure: pmd.Structure) -> dict:
+    """AMBER masks for the host (H1-H3), dummy (D1-D3) and tag guest (G1, G2)
+    anchors; host anchors are checked to select exactly one atom."""
+    g1, g2 = get_tag_anchors(cfg, tag)
+    H1, H2, H3 = (host_anchor_mask(cfg, structure, x) for x in (cfg.h1, cfg.h2, cfg.h3))
+    return {
+        "H1": H1,
+        "H2": H2,
+        "H3": H3,
+        "D1": ":DM1",
+        "D2": ":DM2",
+        "D3": ":DM3",
+        "G1": f":{cfg.guest_resname}&@{g1}",
+        "G2": f":{cfg.guest_resname}&@{g2}",
+    }
+
+
+def build_static_restraints(
+    cfg: Config, structure: pmd.Structure, masks: dict, windows
+) -> list:
+    """The 6 static host-orientation restraints (targets from `structure`).
+    Shared by the shared equilibration (equil.py) and the windows so both
+    hold the host in the same frame."""
+    m = masks
+    return setup_static_restraints(
+        structure,
+        list(windows),
+        m["H1"],
+        m["H2"],
+        m["H3"],
+        m["D1"],
+        m["D2"],
+        m["D3"],
+        m["G1"],
+        m["G2"],
+        k_host_dist=cfg.k_host_static,
+        k_host_angle=cfg.k_host_angle,
+    )
+
+
 def _build_restraints_for_tag(cfg: Config, tag: str):
     """Build static + host conformational + guest restraints for `tag`.
 
@@ -76,44 +144,20 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
     """
     P = paths(cfg)
     T = P.tag(tag)
-    g1, g2 = get_tag_anchors(cfg, tag)
 
-    # Use equil (idealized geometry, guest at r0) as restraint reference.
-    structure = pmd.load_file(str(T.solvated_top), str(T.equil_rst7), structure=True)
-    logger.info(f"[{tag}] restraint reference: equil (idealized axis, guest at r0)")
+    structure = restraint_reference(cfg, tag)
+    logger.info(f"[{tag}] restraint reference: aligned build pose (solvated.rst7)")
 
-    # Window schedule. Release windows (and host conformational restraints)
-    # exist iff cfg.has_host_conformational().
-    attach_fractions = [float(x) / 100 for x in cfg.attach_fractions.split()]
+    windows, attach_fractions, release_fractions = window_schedule(cfg)
     has_host_conf = cfg.has_host_conformational()
-    release_fractions = (
-        [float(x) / 100 for x in cfg.release_fractions.split()][::-1]
-        if has_host_conf
-        else []
-    )
     pull_distances = cfg.pull_distances()
-    windows = (len(attach_fractions), len(pull_distances), len(release_fractions))
     logger.info(f"[{tag}] windows attach/pull/release = {windows}")
 
     host_mask = f":{cfg.host_resname}"
-    H1, H2, H3 = (host_anchor_mask(cfg, structure, x) for x in (cfg.h1, cfg.h2, cfg.h3))
-    G1 = f":{cfg.guest_resname}&@{g1}"
-    G2 = f":{cfg.guest_resname}&@{g2}"
-    D1, D2, D3 = ":DM1", ":DM2", ":DM3"
+    masks = anchor_masks(cfg, tag, structure)
+    D1, D2, G1, G2 = masks["D1"], masks["D2"], masks["G1"], masks["G2"]
 
-    static = setup_static_restraints(
-        structure,
-        list(windows),
-        H1,
-        H2,
-        H3,
-        D1,
-        D2,
-        D3,
-        G1,
-        G2,
-        k_host_dist=cfg.k_host_static,
-    )
+    static = build_static_restraints(cfg, structure, masks, windows)
     host_conf = []
     if has_host_conf:
         # Detect host monomers via SMARTS on the host residue as built.
@@ -150,6 +194,8 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
         k_dist=cfg.k_dist,
         k_angle=cfg.k_angle,
         target_list=target_list,
+        k_beta=cfg.k_beta,
+        beta_target=cfg.beta_target,
     )
 
     # Persist
@@ -158,17 +204,6 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
     save_restraints(host_conf, filepath=str(T.host_restraints_json))
     save_restraints(guest, filepath=str(T.guest_restraints_json))
     logger.info(f"[{tag}] restraints persisted under {T.windows_dir}")
-
-    masks = {
-        "H1": H1,
-        "H2": H2,
-        "H3": H3,
-        "D1": D1,
-        "D2": D2,
-        "D3": D3,
-        "G1": G1,
-        "G2": G2,
-    }
     return static, host_conf, guest, masks, windows, attach_fractions, release_fractions
 
 

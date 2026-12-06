@@ -36,7 +36,7 @@ from ..common.openmm_run import dcd_frame_count
 from . import rest2
 from .config import Config
 from .paths import paths
-from .restraints import check_phase_sharing
+from .restraints import check_phase_sharing, ref_state_restraints
 
 logger = logging.getLogger("analysis")
 
@@ -274,9 +274,9 @@ def _compute_per_tag(cfg: Config, tag: str, method: str = "ti-block") -> dict:
     fe.boot_cycles = 1000
     fe.compute_roi = True
     fe.compute_free_energy(seed=int(cfg.analysis_seed))
-    # Reference-state work (release-side correction). Pattern: 3 active
-    # guest restraints + 3 None placeholders (matches apr/analysis.py).
-    fe.compute_ref_state_work([guest[0], guest[1], None, None, guest[2], None])
+    # Reference-state work (release-side correction): r, θ and (unless
+    # beta_target: none) β, with None for the unrestrained Boresch DOFs.
+    fe.compute_ref_state_work(ref_state_restraints(guest))
     fe.save_results(str(T.windows_dir / "APR_results.json"))
 
     res = fe.results

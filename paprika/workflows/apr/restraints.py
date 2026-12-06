@@ -4,11 +4,14 @@ Restraint definitions for the APR workflow. Three groups:
   static — D1-H1, D2-D1-H1, etc. that hold the host orientation in the
            lab frame relative to the dummy atoms.
   host   — per-monomer dihedral restraints that hold host conformation.
-  guest  — D1-G1 distance (the pull CV), D2-D1-G1 angle, D1-G1-G2 angle.
+  guest  — D1-G1 distance (the pull CV), D2-D1-G1 angle (θ) and, unless
+           disabled, the D1-G1-G2 angle (β, guest orientation).
 
 Targets and fractions match the existing apr/ workflow. Force constants
 default to apr/init.py values; override with kwargs as needed.
 """
+
+import logging
 
 import numpy as np
 import parmed as pmd
@@ -16,16 +19,45 @@ from rdkit import Chem
 
 from paprika import restraints
 
+from .config import normalize_beta_target
+
+logger = logging.getLogger("restraints")
+
+# β targets at or above this (degrees) snap to 180° in beta_target: auto.
+BETA_SNAP_DEG = 170.0
+# Static reference angles closer than this (degrees) to 0° or 180° make the
+# dihedrals that share their atoms ill-defined.
+NEAR_LINEAR_DEG = 10.0
+
+
+def _first_target(r, phase="attach") -> float:
+    t = r.phase[phase]["targets"][0]
+    return float(t.magnitude if hasattr(t, "magnitude") else t)
+
 
 def setup_static_restraints(
-    structure, windows, H1, H2, H3, D1, D2, D3, G1, G2, k_host_dist=5.0
+    structure,
+    windows,
+    H1,
+    H2,
+    H3,
+    D1,
+    D2,
+    D3,
+    G1,
+    G2,
+    k_host_dist=5.0,
+    k_host_angle=250.0,
 ):
     """6 static restraints anchoring host to the dummy frame.
 
     k_host_dist: force constant (kcal/mol/Å²) for the D1-H1 distance
-    restraint. The angle/dihedral restraints are held at 100 kcal/mol/rad².
-    Increase k_host_dist to 20+ when the guest's cavity transit drags the
+    restraint. Increase it to 20+ when the guest's cavity transit drags the
     host (e.g. for ud/dd pull windows with forced cavity exit).
+    k_host_angle: force constant (kcal/mol/rad²) for the 2 angle and 3
+    dihedral restraints. Targets are measured in `structure`; a warning is
+    logged when D2-D1-H1 or D1-H1-H2 is within 10° of linear (the dihedrals
+    through those atoms are then ill-defined).
     """
     static = []
 
@@ -42,7 +74,7 @@ def setup_static_restraints(
         restraint_mask_list=[D2, D1, H1],
         num_window_list=windows,
         ref_structure=structure,
-        force_constant=100.0,
+        force_constant=k_host_angle,
         amber_index=False,
     )
     static.append(r)
@@ -51,7 +83,7 @@ def setup_static_restraints(
         restraint_mask_list=[D3, D2, D1, H1],
         num_window_list=windows,
         ref_structure=structure,
-        force_constant=100.0,
+        force_constant=k_host_angle,
         amber_index=False,
     )
     static.append(r)
@@ -60,7 +92,7 @@ def setup_static_restraints(
         restraint_mask_list=[D1, H1, H2],
         num_window_list=windows,
         ref_structure=structure,
-        force_constant=100.0,
+        force_constant=k_host_angle,
         amber_index=False,
     )
     static.append(r)
@@ -69,7 +101,7 @@ def setup_static_restraints(
         restraint_mask_list=[D2, D1, H1, H2],
         num_window_list=windows,
         ref_structure=structure,
-        force_constant=100.0,
+        force_constant=k_host_angle,
         amber_index=False,
     )
     static.append(r)
@@ -78,10 +110,19 @@ def setup_static_restraints(
         restraint_mask_list=[D1, H1, H2, H3],
         num_window_list=windows,
         ref_structure=structure,
-        force_constant=100.0,
+        force_constant=k_host_angle,
         amber_index=False,
     )
     static.append(r)
+
+    for r, label in ((static[1], "D2-D1-H1"), (static[3], "D1-H1-H2")):
+        ang = _first_target(r)
+        if min(ang, 180.0 - ang) < NEAR_LINEAR_DEG:
+            logger.warning(
+                f"static restraint {label} reference angle is {ang:.1f}°, within "
+                f"{NEAR_LINEAR_DEG:.0f}° of linear: the dihedrals through these "
+                f"atoms are ill-defined (choose other host anchors h1/h2/h3)"
+            )
 
     return static
 
@@ -259,10 +300,18 @@ def setup_guest_restraints(
     k_dist=6.0,
     k_angle=100.0,
     target_list=None,
+    k_beta=25.0,
+    beta_target="auto",
 ):
     """
-    3 guest restraints: D1-G1 distance (pull CV), D2-D1-G1 angle (180°),
-    D1-G1-G2 angle (180°).
+    Guest restraints [r, θ, β]: D1-G1 distance (pull CV), D2-D1-G1 angle
+    (θ = 180°, force constant k_angle) and D1-G1-G2 angle (β, k_beta).
+
+    beta_target: "auto" measures β in `structure` (the aligned build pose)
+    and uses it, snapping values >= 170° to 180° (so the guest axis does not
+    keep crossing the cone cusp); a number is used as the target (degrees);
+    None / "none" omits the β restraint and returns [r, θ]. The β target is
+    constant across attach, pull and release — never ramped.
 
     target_list: if given, a list of float (Å) defining exact pull-window
     targets (paprika Method 5). Overrides final_distance for pull target
@@ -319,25 +368,71 @@ def setup_guest_restraints(
     r.initialize()
     out.append(r)
 
-    # Angle 2 — D1-G1-G2 = 180° (locks guest orientation)
+    # Angle 2 — D1-G1-G2 = β0 (holds guest orientation), optional
+    beta0 = resolve_beta_target(structure, D1, G1, G2, beta_target)
+    if beta0 is None:
+        return out
     r = restraints.DAT_restraint()
     r.mask1, r.mask2, r.mask3 = D1, G1, G2
     r.topology = structure
     r.auto_apr = True
     r.continuous_apr = True
     r.amber_index = False
-    r.attach["target"] = 180.0
+    r.attach["target"] = beta0
     r.attach["fraction_list"] = attach_fractions
-    r.attach["fc_final"] = k_angle
-    r.pull["target_final"] = 180.0
+    r.attach["fc_final"] = k_beta
+    r.pull["target_final"] = beta0
     r.pull["num_windows"] = windows[1]
-    r.release["target"] = 180.0
+    r.release["target"] = beta0
     r.release["fraction_list"] = [1.0] * len(release_fractions)
-    r.release["fc_final"] = k_angle
+    r.release["fc_final"] = k_beta
     r.initialize()
     out.append(r)
 
     return out
+
+
+def measure_angle(structure, mask1, mask2, mask3) -> float:
+    """Angle (degrees) between the single atoms selected by three AMBER
+    masks in `structure`."""
+    from parmed.amber.mask import AmberMask
+
+    xyz = []
+    for m in (mask1, mask2, mask3):
+        idx = list(AmberMask(structure, m).Selected())
+        if len(idx) != 1:
+            raise RuntimeError(f"mask {m!r} matched {len(idx)} atoms (need 1)")
+        a = structure.atoms[idx[0]]
+        xyz.append(np.array([a.xx, a.xy, a.xz], dtype=float))
+    u, v = xyz[0] - xyz[1], xyz[2] - xyz[1]
+    c = np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v))
+    return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))
+
+
+def resolve_beta_target(structure, D1, G1, G2, beta_target="auto"):
+    """β0 (degrees) for the D1-G1-G2 restraint, or None to omit it."""
+    value = normalize_beta_target(beta_target)
+    if value is None:
+        logger.info("β (D1-G1-G2) restraint disabled (beta_target: none)")
+        return None
+    if value != "auto":
+        logger.info(f"β (D1-G1-G2) target {value:.1f}° (from config)")
+        return value
+    measured = measure_angle(structure, D1, G1, G2)
+    beta0 = 180.0 if measured >= BETA_SNAP_DEG else measured
+    logger.info(
+        f"β (D1-G1-G2) measured {measured:.1f}° in the reference pose → "
+        f"target {beta0:.1f}°"
+        + (f" (snapped: >= {BETA_SNAP_DEG:.0f}°)" if beta0 != measured else "")
+    )
+    return beta0
+
+
+def ref_state_restraints(guest) -> list:
+    """Boresch [r, θ, φ, α, β, γ] list for fe_calc.compute_ref_state_work from
+    the guest restraints [r, θ] or [r, θ, β]."""
+    beta = guest[2] if len(guest) > 2 else None
+    return [guest[0], guest[1], None, None, beta, None]
 
 
 # ── Phase sharing validation ─────────────────────────────────────────────────
