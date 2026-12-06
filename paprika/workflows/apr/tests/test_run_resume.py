@@ -363,3 +363,25 @@ def test_rest2_scale_survives_resume(rwindow, rcfg, fast_frames, monkeypatch):
     run._run_production(rcfg, rwindow, 0.002, None)
     run._run_production(rcfg, rwindow, 0.004, None)
     assert len(seen) == 4 and all(x == pytest.approx(0.6) for x in seen)
+
+
+def test_minimize_with_clash_recovery_cpu_fallback(rwindow, rcfg):
+    """_minimize_with_clash_recovery falls back to CPU with stock system.xml
+    when minimizeEnergy fails with OpenMM's missing-kernel error, keeping the
+    REST2 scale intact on the original Context."""
+    from paprika.workflows.apr import rest2
+
+    sim = run._window_simulation(rcfg, rwindow, "minimized.pdb", 0.002, None)
+    assert rest2.get_scale(sim.context) == pytest.approx(0.6)
+
+    def kernel_err(**_kw):
+        raise openmm.OpenMMException(
+            "Specified a Platform for a Context which does not support "
+            "all required kernels"
+        )
+
+    sim.minimizeEnergy = kernel_err
+    run._minimize_with_clash_recovery(sim, rwindow)
+    assert rest2.get_scale(sim.context) == pytest.approx(0.6)
+    e = sim.context.getState(getEnergy=True).getPotentialEnergy()
+    assert np.isfinite(e.value_in_unit(unit.kilojoule_per_mole))

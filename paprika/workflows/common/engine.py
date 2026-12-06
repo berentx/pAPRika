@@ -16,7 +16,11 @@ below that, and a box that shrinks below it during NPT aborts the run.
 
 from __future__ import annotations
 
+import logging
+
 import openmm
+
+logger = logging.getLogger("engine")
 
 ENGINES = ("openmm", "cupotential")
 
@@ -139,3 +143,73 @@ def monte_carlo_barostat(engine: str, pressure, temperature, frequency: int = 25
     if engine == "cupotential":
         return _nv().MonteCarloBarostat(pressure, temperature, frequency)
     return openmm.MonteCarloBarostat(pressure, temperature, frequency)
+
+
+def minimize_energy(
+    sim,
+    *,
+    tolerance=None,
+    max_iterations: int = 0,
+    stock_system=None,
+    where: str = "",
+) -> bool:
+    """Minimize ``sim`` on its current platform; on a missing-kernel error
+    (e.g. OpenMM's minimizer CPU/Reference fallback hitting a CUDA-only
+    cuPotential force), minimize an equivalent stock-OpenMM Context on CPU
+    and copy the minimized positions back to ``sim.context``.
+
+    ``stock_system`` is an unconverted OpenMM ``System`` or a zero-argument
+    callable returning one (invoked only if the fallback is needed). Returns
+    True when the CPU fallback was used, False otherwise.
+    """
+    import openmm.unit as unit
+
+    tol = (
+        10.0 * unit.kilojoules_per_mole / unit.nanometer
+        if tolerance is None
+        else tolerance
+    )
+    pre = None
+    params = None
+    if stock_system is not None:
+        pre = sim.context.getState(getPositions=True, enforcePeriodicBox=False)
+        params = dict(sim.context.getParameters())
+    try:
+        sim.minimizeEnergy(tolerance=tol, maxIterations=max_iterations)
+        return False
+    except openmm.OpenMMException as exc:
+        plat_name = sim.context.getPlatform().getName()
+        if (
+            stock_system is None
+            or plat_name == "CPU"
+            or "does not support all required kernels" not in str(exc).lower()
+        ):
+            raise
+        prefix = f"[{where}] " if where else ""
+        logger.warning(
+            f"{prefix}minimization failed on {plat_name} ({exc}); "
+            f"retrying on CPU with stock OpenMM and restoring positions to {plat_name}"
+        )
+
+    sys_cpu = stock_system() if callable(stock_system) else stock_system
+    cpu_integ = openmm.VerletIntegrator(0.001 * unit.picoseconds)
+    cpu_ctx = openmm.Context(
+        sys_cpu, cpu_integ, openmm.Platform.getPlatformByName("CPU")
+    )
+    try:
+        if sys_cpu.usesPeriodicBoundaryConditions():
+            cpu_ctx.setPeriodicBoxVectors(*pre.getPeriodicBoxVectors())
+        cpu_ctx.setPositions(pre.getPositions())
+        cpu_params = cpu_ctx.getParameters()
+        for name, val in params.items():
+            if name in cpu_params:
+                cpu_ctx.setParameter(name, val)
+        openmm.LocalEnergyMinimizer.minimize(cpu_ctx, tol, max_iterations)
+        min_pos = cpu_ctx.getState(
+            getPositions=True, enforcePeriodicBox=False
+        ).getPositions()
+    finally:
+        del cpu_ctx
+        del cpu_integ
+    sim.context.setPositions(min_pos)
+    return True

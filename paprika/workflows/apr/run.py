@@ -24,6 +24,7 @@ from ..common.engine import (
     check_cupotential_box,
     convert_system,
     langevin_integrator,
+    minimize_energy,
     monte_carlo_barostat,
 )
 from ..common.openmm_run import (
@@ -105,7 +106,21 @@ def _minimize_with_clash_recovery(sim, window_dir: Path) -> None:
     No-op for healthy windows, so existing projects minimize exactly as before.
     """
     tol = 1.0 * unit.kilojoules_per_mole / unit.nanometer
-    sim.minimizeEnergy(tolerance=tol, maxIterations=10000)
+    system_xml = window_dir / "system.xml"
+
+    def _stock_system():
+        with open(system_xml) as f:
+            return openmm.XmlSerializer.deserialize(f.read())
+
+    stock = _stock_system if system_xml.exists() else None
+
+    minimize_energy(
+        sim,
+        tolerance=tol,
+        max_iterations=10000,
+        stock_system=stock,
+        where=window_dir.name,
+    )
     energy = sim.context.getState(getEnergy=True).getPotentialEnergy()
     if energy < _stuck_threshold(sim) * unit.kilojoule_per_mole:
         return
@@ -119,7 +134,13 @@ def _minimize_with_clash_recovery(sim, window_dir: Path) -> None:
         positions.value_in_unit(unit.nanometer), sim.topology
     )
     sim.context.setPositions(nudged * unit.nanometer)
-    sim.minimizeEnergy(tolerance=tol, maxIterations=10000)
+    minimize_energy(
+        sim,
+        tolerance=tol,
+        max_iterations=10000,
+        stock_system=stock,
+        where=window_dir.name,
+    )
     energy = sim.context.getState(getEnergy=True).getPotentialEnergy()
     logger.warning(
         f"[{window_dir.name}] clash nudge: {passes} passes, "

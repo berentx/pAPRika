@@ -154,3 +154,91 @@ def test_cupotential_matches_stock_restraints_and_rest2():
     assert (b[0.5] - b[1.0]) == pytest.approx(a[0.5] - a[1.0], rel=1e-2, abs=0.5)
     assert np.isfinite(b["duds"])
     assert b["duds"] == pytest.approx(a["duds"], rel=1e-2, abs=0.5)
+
+
+def test_minimize_energy_cpu_fallback_copies_positions_and_params():
+    """On a missing-kernel OpenMMException, minimize_energy minimizes the stock
+    system on CPU (preserving box vectors and global parameters like REST2) and
+    copies the minimized positions back to the original Context."""
+    import openmm.app as app
+
+    top = app.Topology()
+    res = top.addResidue("AR", top.addChain())
+    top.addAtom("AR", app.element.argon, res)
+
+    def make_sys():
+        s = openmm.System()
+        s.addParticle(39.9)
+        f = openmm.CustomExternalForce("100*((x-x0)^2 + y^2 + z^2)")
+        f.addGlobalParameter("x0", 0.0)
+        f.addParticle(0, [])
+        s.addForce(f)
+        return s
+
+    sim = app.Simulation(
+        top,
+        make_sys(),
+        openmm.VerletIntegrator(0.001 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    sim.context.setPositions([openmm.Vec3(1.0, 0.5, -0.5)] * unit.nanometer)
+    # Non-default global parameter: CPU fallback must carry this over so the
+    # minimum lands at x = 0.25 nm, not the default x = 0.0 nm.
+    sim.context.setParameter("x0", 0.25)
+
+    def boom(**_kw):
+        raise openmm.OpenMMException(
+            "Specified a Platform for a Context which does not support "
+            "all required kernels"
+        )
+
+    sim.minimizeEnergy = boom
+    used_fallback = engine.minimize_energy(
+        sim,
+        tolerance=1.0 * unit.kilojoules_per_mole / unit.nanometer,
+        max_iterations=500,
+        stock_system=make_sys,
+        where="p010",
+    )
+    assert used_fallback is True
+    pos = sim.context.getState(getPositions=True).getPositions(asNumpy=True)
+    xyz = pos.value_in_unit(unit.nanometer)[0]
+    assert xyz[0] == pytest.approx(0.25, abs=1e-3)
+    assert xyz[1] == pytest.approx(0.0, abs=1e-3)
+    assert xyz[2] == pytest.approx(0.0, abs=1e-3)
+
+
+def test_minimize_energy_re_raises_unrelated_or_without_stock():
+    import openmm.app as app
+
+    top = app.Topology()
+    res = top.addResidue("AR", top.addChain())
+    top.addAtom("AR", app.element.argon, res)
+    sys_ = openmm.System()
+    sys_.addParticle(39.9)
+    sim = app.Simulation(
+        top,
+        sys_,
+        openmm.VerletIntegrator(0.001 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    sim.context.setPositions([openmm.Vec3(0.0, 0.0, 0.0)] * unit.nanometer)
+
+    # Without stock_system, missing-kernel error propagates.
+    def kernel_err(**_kw):
+        raise openmm.OpenMMException(
+            "Specified a Platform for a Context which does not support "
+            "all required kernels"
+        )
+
+    sim.minimizeEnergy = kernel_err
+    with pytest.raises(openmm.OpenMMException, match="required kernels"):
+        engine.minimize_energy(sim, max_iterations=10, stock_system=None)
+
+    # Unrelated OpenMMException propagates even with stock_system set.
+    def nan_err(**_kw):
+        raise openmm.OpenMMException("Particle coordinate is NaN")
+
+    sim.minimizeEnergy = nan_err
+    with pytest.raises(openmm.OpenMMException, match="NaN"):
+        engine.minimize_energy(sim, max_iterations=10, stock_system=lambda: sys_)
