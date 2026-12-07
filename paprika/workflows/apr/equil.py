@@ -26,6 +26,7 @@ from paprika.restraints.openmm import apply_dat_restraint, apply_positional_rest
 
 from ..common.engine import (
     check_cupotential_box,
+    check_minimized_state,
     convert_system,
     langevin_integrator,
     minimize_energy,
@@ -188,6 +189,11 @@ def stage_equil(cfg: Config, tag: str, gpu_index: str = "0") -> None:
             else None
         ),
         where=f"{tag} equilibration",
+    )
+    e_min, f_min = check_minimized_state(sim, where=f"{tag} equilibration")
+    logger.info(
+        f"[{tag}]   minimized: E = {e_min:.1f} kJ/mol, "
+        f"max|F| = {f_min:.1f} kJ/(mol·nm)"
     )
     sim.context.setVelocitiesToTemperature(temp)
 

@@ -21,7 +21,9 @@ import openmm.app as app
 import openmm.unit as unit
 
 from ..common.engine import (
+    MinimizationError,
     check_cupotential_box,
+    check_minimized_state,
     convert_system,
     langevin_integrator,
     minimize_energy,
@@ -101,12 +103,13 @@ def _nudge_clashes(positions_nm, topology, cutoff=0.15, target=0.16, passes=20):
 
 
 def _minimize_with_clash_recovery(sim, window_dir: Path) -> None:
-    """Minimize; if the result is still exploding, nudge clashes and retry.
-
-    No-op for healthy windows, so existing projects minimize exactly as before.
+    """Minimize; if energy or residual force is still unacceptable, nudge
+    steric clashes and retry. Raises :class:`MinimizationError` with clear
+    energy/force/atom diagnostics if minimization still fails.
     """
     tol = 1.0 * unit.kilojoules_per_mole / unit.nanometer
     system_xml = window_dir / "system.xml"
+    e_limit = _stuck_threshold(sim)
 
     def _stock_system():
         with open(system_xml) as f:
@@ -121,14 +124,12 @@ def _minimize_with_clash_recovery(sim, window_dir: Path) -> None:
         stock_system=stock,
         where=window_dir.name,
     )
-    energy = sim.context.getState(getEnergy=True).getPotentialEnergy()
-    if energy < _stuck_threshold(sim) * unit.kilojoule_per_mole:
+    try:
+        check_minimized_state(sim, energy_limit=e_limit, where=window_dir.name)
         return
+    except MinimizationError as first_exc:
+        logger.warning(f"{first_exc} — nudging steric clashes and retrying")
 
-    logger.warning(
-        f"[{window_dir.name}] minimization stuck at {energy} — "
-        f"nudging steric clashes and retrying"
-    )
     positions = sim.context.getState(getPositions=True).getPositions(asNumpy=True)
     nudged, passes, max_disp = _nudge_clashes(
         positions.value_in_unit(unit.nanometer), sim.topology
@@ -141,16 +142,21 @@ def _minimize_with_clash_recovery(sim, window_dir: Path) -> None:
         stock_system=stock,
         where=window_dir.name,
     )
-    energy = sim.context.getState(getEnergy=True).getPotentialEnergy()
-    logger.warning(
-        f"[{window_dir.name}] clash nudge: {passes} passes, "
-        f"max displacement {max_disp * 10:.2f} Å → E = {energy}"
-    )
-    if energy >= _stuck_threshold(sim) * unit.kilojoule_per_mole:
-        raise RuntimeError(
-            f"[{window_dir.name}] minimization still diverged after clash "
-            f"nudge (E = {energy}); inspect system.pdb for a broken build"
+    try:
+        e_after, f_after = check_minimized_state(
+            sim, energy_limit=e_limit, where=window_dir.name
         )
+    except MinimizationError as retry_exc:
+        raise MinimizationError(
+            f"[{window_dir.name}] minimization failed after clash nudge "
+            f"({passes} passes, max displacement {max_disp * 10:.2f} Å): "
+            f"{retry_exc}"
+        ) from retry_exc
+    logger.warning(
+        f"[{window_dir.name}] clash nudge recovered: {passes} passes, "
+        f"max displacement {max_disp * 10:.2f} Å → E = {e_after:.1f} kJ/mol, "
+        f"max|F| = {f_after:.1f} kJ/(mol·nm)"
+    )
 
 
 # A guest whose heavy atoms sit closer than this to the host after minimization is
@@ -204,82 +210,145 @@ def _host_guest_min_dist(cfg: Config, positions_nm, topology) -> float:
     return float(d.min())
 
 
+def _load_donor_positions_nm(path: Path) -> np.ndarray:
+    """Load atomic positions (nm) from an OpenMM XML state (.rst) or PDB."""
+    if path.suffix == ".rst":
+        with open(path) as f:
+            state = openmm.XmlSerializer.deserialize(f.read())
+        return np.asarray(
+            state.getPositions(asNumpy=True).value_in_unit(unit.nanometer), dtype=float
+        )
+    pdb = app.PDBFile(str(path))
+    return np.asarray(
+        pdb.getPositions(asNumpy=True).value_in_unit(unit.nanometer), dtype=float
+    )
+
+
 def _donor_solute_pose(cfg: Config, window_dir: Path, topology, n_solute: int):
     """Solute coordinates (nm) from the nearest λ-neighbour that is itself clean.
 
-    Neighbouring pull windows differ by one `pull_offset` (0.4 Å) in restraint
-    target, so a neighbour's equilibrated pose is a valid starting point — the
-    500 ps restrained equilibration walks the guest the rest of the way. Only the
-    solute is taken; this window keeps its own water, because each window is
-    solvated independently and the atom counts differ.
+    Searches neighbours (±1, ±2, ±3) in two passes:
+      1. equilibrated coordinates (``equilibration.rst``) — preferred
+      2. minimized or initial coordinates (``minimized.pdb``, ``system.pdb``) —
+         available even when neighbours have not finished equilibration yet.
 
-    Yields (donor_name, positions) best-neighbour-first.
+    Only the solute (host + guest + dummies) is copied; the target window keeps
+    its own solvent box because each pull window is solvated independently.
+    Yields ``(donor_label, solute_positions_nm)`` best-neighbour-first.
     """
-    import numpy as np
-
     name = window_dir.name
     phase, num = name[0], int(name[1:])
-    for delta in (-1, 1, -2, 2, -3, 3):
-        cand = window_dir.parent / f"{phase}{num + delta:03d}"
-        rst = cand / "equilibration.rst"
-        if not cand.is_dir() or not rst.exists():
-            continue
-        with open(rst) as f:
-            state = openmm.XmlSerializer.deserialize(f.read())
-        pos = np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer))
-        # Reject a donor that is itself jammed, or we just copy the pathology.
-        if _host_guest_min_dist(cfg, pos, topology) < JAM_MIN_DIST_NM:
-            logger.warning(f"[{name}] donor {cand.name} is itself jammed; skipping")
-            continue
-        yield cand.name, pos[:n_solute]
+    offsets = (-1, 1, -2, 2, -3, 3)
+
+    # Pass 1: equilibrated neighbours; Pass 2: minimized / initial neighbours.
+    source_passes = (("equilibration.rst",), ("minimized.pdb", "system.pdb"))
+    for sources in source_passes:
+        for delta in offsets:
+            cand = window_dir.parent / f"{phase}{num + delta:03d}"
+            if not cand.is_dir():
+                continue
+            for src in sources:
+                p = cand / src
+                if not p.exists():
+                    continue
+                try:
+                    pos = _load_donor_positions_nm(p)
+                except Exception as exc:
+                    logger.warning(f"[{name}] failed to read donor {cand.name}/{src}: {exc}")
+                    continue
+                if len(pos) < n_solute or not np.all(np.isfinite(pos[:n_solute])):
+                    continue
+                d_min = _host_guest_min_dist(cfg, pos, topology)
+                if d_min < JAM_MIN_DIST_NM:
+                    logger.warning(
+                        f"[{name}] donor {cand.name}/{src} is jammed "
+                        f"(host–guest min {d_min * 10:.2f} Å); skipping"
+                    )
+                    continue
+                yield f"{cand.name}/{src}", pos[:n_solute]
 
 
-def _unjam(cfg: Config, sim, window_dir: Path) -> None:
+def _reseed_from_neighbors(
+    cfg: Config,
+    sim,
+    window_dir: Path,
+    *,
+    reason: str,
+    base_positions_nm: np.ndarray | None = None,
+) -> None:
+    """Copy a clean solute pose from a neighbouring window (equilibrated first,
+    then minimized/initial) onto this window's solvent and re-minimize."""
+    n_solute = len(_solute_indices(cfg, sim.topology))
+    if base_positions_nm is None:
+        base_positions_nm = np.asarray(
+            sim.context.getState(getPositions=True)
+            .getPositions(asNumpy=True)
+            .value_in_unit(unit.nanometer),
+            dtype=float,
+        )
+
+    tried = []
+    for donor_label, donor_solute in _donor_solute_pose(
+        cfg, window_dir, sim.topology, n_solute
+    ):
+        tried.append(donor_label)
+        pos = base_positions_nm.copy()
+        pos[:n_solute] = donor_solute
+        sim.context.setPositions(pos * unit.nanometer)
+        try:
+            _minimize_with_clash_recovery(sim, window_dir)
+        except MinimizationError as exc:
+            logger.warning(
+                f"[{window_dir.name}] donor {donor_label} failed minimization: {exc}"
+            )
+            continue
+        cur = np.asarray(
+            sim.context.getState(getPositions=True)
+            .getPositions(asNumpy=True)
+            .value_in_unit(unit.nanometer),
+            dtype=float,
+        )
+        d = _host_guest_min_dist(cfg, cur, sim.topology)
+        logger.warning(
+            f"[{window_dir.name}] reseeded from {donor_label}: "
+            f"host–guest min now {d * 10:.2f} Å"
+        )
+        if d >= JAM_MIN_DIST_NM:
+            return
+    donors_str = ", ".join(tried) if tried else "none available"
+    raise MinimizationError(
+        f"[{window_dir.name}] recovery failed after searching neighbours "
+        f"({donors_str}); trigger: {reason}"
+    )
+
+
+def _unjam(
+    cfg: Config, sim, window_dir: Path, base_positions_nm: np.ndarray | None = None
+) -> None:
     """Detect a mechanically jammed guest and reseed the solute from a neighbour.
 
     Runs after minimization. Raises if the jam survives every donor, so the window
     fails loudly instead of contributing a meaningless dU/dλ to the TI integral.
     """
-    import numpy as np
-
-    def current():
-        return np.asarray(
-            sim.context.getState(getPositions=True)
-            .getPositions(asNumpy=True)
-            .value_in_unit(unit.nanometer)
-        )
-
-    d = _host_guest_min_dist(cfg, current(), sim.topology)
+    cur = np.asarray(
+        sim.context.getState(getPositions=True)
+        .getPositions(asNumpy=True)
+        .value_in_unit(unit.nanometer),
+        dtype=float,
+    )
+    d = _host_guest_min_dist(cfg, cur, sim.topology)
     if d >= JAM_MIN_DIST_NM:
         return
 
-    n_solute = len(_solute_indices(cfg, sim.topology))
-    logger.warning(
-        f"[{window_dir.name}] guest JAMMED in the host wall "
-        f"(host–guest min {d * 10:.2f} Å < {JAM_MIN_DIST_NM * 10:.2f} Å) "
-        f"— reseeding the solute from a neighbouring window"
+    reason = (
+        f"guest jammed in host wall "
+        f"(host–guest min {d * 10:.2f} Å < {JAM_MIN_DIST_NM * 10:.2f} Å)"
     )
-    for donor_name, donor_solute in _donor_solute_pose(
-        cfg, window_dir, sim.topology, n_solute
-    ):
-        pos = current()
-        pos[:n_solute] = donor_solute
-        sim.context.setPositions(pos * unit.nanometer)
-        # Transplanting the solute leaves this window's water overlapping it;
-        # that is the ordinary huge-energy start the nudge path already handles.
-        _minimize_with_clash_recovery(sim, window_dir)
-        d = _host_guest_min_dist(cfg, current(), sim.topology)
-        logger.warning(
-            f"[{window_dir.name}] reseeded from {donor_name}: "
-            f"host–guest min now {d * 10:.2f} Å"
-        )
-        if d >= JAM_MIN_DIST_NM:
-            return
-    raise RuntimeError(
-        f"[{window_dir.name}] guest still jammed (host–guest min {d * 10:.2f} Å) "
-        f"after reseeding from every available neighbour — inspect "
-        f'{window_dir / "system.pdb"}; this window would otherwise contribute a '
-        f"meaningless dU/dλ"
+    logger.warning(
+        f"[{window_dir.name}] {reason} — reseeding solute from a neighbouring window"
+    )
+    _reseed_from_neighbors(
+        cfg, sim, window_dir, reason=reason, base_positions_nm=base_positions_nm
     )
 
 
@@ -368,8 +437,23 @@ def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> No
             fresh=not window_dir.name.startswith("a"),
         )
 
-    _minimize_with_clash_recovery(sim, window_dir)
-    _unjam(cfg, sim, window_dir)
+    init_pos_nm = np.asarray(
+        sim.context.getState(getPositions=True)
+        .getPositions(asNumpy=True)
+        .value_in_unit(unit.nanometer),
+        dtype=float,
+    )
+    try:
+        _minimize_with_clash_recovery(sim, window_dir)
+    except MinimizationError as exc:
+        logger.warning(
+            f"[{window_dir.name}] initial minimization failed ({exc}); "
+            f"searching neighbouring windows for clean coordinates"
+        )
+        _reseed_from_neighbors(
+            cfg, sim, window_dir, reason=str(exc), base_positions_nm=init_pos_nm
+        )
+    _unjam(cfg, sim, window_dir, base_positions_nm=init_pos_nm)
     _write_pdb(
         sim, sim.context.getState(getPositions=True), window_dir / "minimized.pdb"
     )

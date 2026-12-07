@@ -242,3 +242,73 @@ def test_minimize_energy_re_raises_unrelated_or_without_stock():
     sim.minimizeEnergy = nan_err
     with pytest.raises(openmm.OpenMMException, match="NaN"):
         engine.minimize_energy(sim, max_iterations=10, stock_system=lambda: sys_)
+
+
+def test_minimize_energy_fallback_on_silent_stall():
+    """If minimizeEnergy returns without raising while leaving huge residual
+    forces (as cuPotential can), minimize_energy triggers the stock-OpenMM
+    fallback and converges cleanly."""
+    import openmm.app as app
+
+    top = app.Topology()
+    res = top.addResidue("AR", top.addChain())
+    top.addAtom("AR", app.element.argon, res)
+
+    def make_sys():
+        s = openmm.System()
+        s.addParticle(39.9)
+        f = openmm.CustomExternalForce("50000*((x-x0)^2 + y^2 + z^2)")
+        f.addGlobalParameter("x0", 0.0)
+        f.addParticle(0, [])
+        s.addForce(f)
+        return s
+
+    sim = app.Simulation(
+        top,
+        make_sys(),
+        openmm.VerletIntegrator(0.001 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    # Force at x=1.0 is 100,000 kJ/(mol*nm) >> 1e4 limit.
+    sim.context.setPositions([openmm.Vec3(1.0, 0.0, 0.0)] * unit.nanometer)
+    sim.context.setParameter("x0", 0.2)
+
+    # Simulate a silent stall: minimizeEnergy does nothing and returns cleanly.
+    sim.minimizeEnergy = lambda **_kw: None
+    used_fallback = engine.minimize_energy(
+        sim,
+        tolerance=1.0 * unit.kilojoules_per_mole / unit.nanometer,
+        max_iterations=500,
+        stock_system=make_sys,
+        where="p001",
+    )
+    assert used_fallback is True
+    e_kj, max_f = engine.check_minimized_state(sim, where="p001")
+    assert e_kj < 1.0
+    assert max_f < 10.0
+    pos = sim.context.getState(getPositions=True).getPositions(asNumpy=True)
+    assert pos.value_in_unit(unit.nanometer)[0][0] == pytest.approx(0.2, abs=1e-3)
+
+
+def test_check_minimized_state_raises_clear_diagnostics():
+    import openmm.app as app
+
+    top = app.Topology()
+    res = top.addResidue("CHL", top.addChain())
+    top.addAtom("H152", app.element.hydrogen, res)
+
+    s = openmm.System()
+    s.addParticle(1.0)
+    f = openmm.CustomExternalForce("50000*(x^2 + y^2 + z^2)")
+    f.addParticle(0, [])
+    s.addForce(f)
+
+    sim = app.Simulation(
+        top,
+        s,
+        openmm.VerletIntegrator(0.001 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    sim.context.setPositions([openmm.Vec3(1.0, 0.0, 0.0)] * unit.nanometer)
+    with pytest.raises(engine.MinimizationError, match=r"\[p001\].*max\|F\|.*CHL1:H152"):
+        engine.check_minimized_state(sim, energy_limit=0.0, where="p001")

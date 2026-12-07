@@ -385,3 +385,113 @@ def test_minimize_with_clash_recovery_cpu_fallback(rwindow, rcfg):
     assert rest2.get_scale(sim.context) == pytest.approx(0.6)
     e = sim.context.getState(getEnergy=True).getPotentialEnergy()
     assert np.isfinite(e.value_in_unit(unit.kilojoule_per_mole))
+
+
+def test_reseed_from_neighbors_prefers_equil_then_initial(tmp_path):
+    """On MinimizationError, _reseed_from_neighbors searches neighbouring
+    windows' equilibrated (.rst) and initial (system.pdb) coordinates and
+    copies a clean solute pose while preserving the target window's solvent."""
+    import openmm.app as app
+
+    from paprika.workflows.apr.config import Config
+    from paprika.workflows.common.engine import MinimizationError
+
+    top = app.Topology()
+    ch = top.addChain()
+    r_h = top.addResidue("MOL", ch)
+    top.addAtom("C1", app.element.carbon, r_h)
+    r_g = top.addResidue("CHL", ch)
+    top.addAtom("C2", app.element.carbon, r_g)
+    r_w = top.addResidue("HOH", ch)
+    top.addAtom("O", app.element.oxygen, r_w)
+
+    def make_sys():
+        s = openmm.System()
+        for m in (12.0, 12.0, 16.0):
+            s.addParticle(m)
+        f = openmm.CustomExternalForce("10*(x^2 + y^2 + z^2)")
+        for i in range(3):
+            f.addParticle(i, [])
+        s.addForce(f)
+        return s
+
+    win_root = tmp_path / "windows"
+    p000 = win_root / "p000"
+    p001 = win_root / "p001"
+    p002 = win_root / "p002"
+    for d in (p000, p001, p002):
+        d.mkdir(parents=True)
+        (d / "system.xml").write_text(openmm.XmlSerializer.serialize(make_sys()))
+
+    # p000 has a clean initial system.pdb (host-guest dist = 0.50 nm >= 0.25 nm)
+    with open(p000 / "system.pdb", "w") as f:
+        app.PDBFile.writeFile(
+            top,
+            [
+                openmm.Vec3(0.0, 0.0, 0.0),
+                openmm.Vec3(0.0, 0.0, 0.5),
+                openmm.Vec3(1.0, 1.0, 1.0),
+            ]
+            * unit.nanometer,
+            f,
+        )
+    # p002 has an equilibrated state (equilibration.rst) with host-guest dist = 0.60 nm
+    sim2 = app.Simulation(
+        top,
+        make_sys(),
+        openmm.VerletIntegrator(0.001 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    sim2.context.setPositions(
+        [
+            openmm.Vec3(0.0, 0.0, 0.0),
+            openmm.Vec3(0.0, 0.0, 0.6),
+            openmm.Vec3(2.0, 2.0, 2.0),
+        ]
+        * unit.nanometer
+    )
+    (p002 / "equilibration.rst").write_text(
+        openmm.XmlSerializer.serialize(sim2.context.getState(getPositions=True))
+    )
+
+    cfg = Config(h1="C1", h2="C1", h3="C1", host_resname="MOL", guest_resname="CHL")
+    donors = list(run._donor_solute_pose(cfg, p001, top, n_solute=2))
+    # Equilibrated p002/equilibration.rst comes before initial p000/system.pdb
+    assert [lbl for lbl, _ in donors] == ["p002/equilibration.rst", "p000/system.pdb"]
+
+    # Now test _reseed_from_neighbors copying p000/system.pdb when no .rst exists
+    (p002 / "equilibration.rst").unlink()
+    sim1 = app.Simulation(
+        top,
+        make_sys(),
+        openmm.VerletIntegrator(0.001 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    base_pos = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.05], [0.3, 0.4, 0.5]])
+    sim1.context.setPositions(base_pos * unit.nanometer)
+
+    # Mock minimize to leave positions unchanged (only testing transplant + check)
+    orig_min = run._minimize_with_clash_recovery
+    try:
+        run._minimize_with_clash_recovery = lambda _s, _d: None
+        run._reseed_from_neighbors(
+            cfg, sim1, p001, reason="test failure", base_positions_nm=base_pos
+        )
+    finally:
+        run._minimize_with_clash_recovery = orig_min
+
+    pos_after = (
+        sim1.context.getState(getPositions=True)
+        .getPositions(asNumpy=True)
+        .value_in_unit(unit.nanometer)
+    )
+    # Guest (idx 1) copied from p000/system.pdb (z=0.5), water (idx 2) preserved!
+    assert pos_after[1][2] == pytest.approx(0.5, abs=1e-4)
+    assert pos_after[2][0] == pytest.approx(0.3, abs=1e-4)
+
+    # If no clean donor exists, raises MinimizationError clearly
+    (p000 / "system.pdb").unlink()
+    with pytest.raises(MinimizationError, match="none available"):
+        run._reseed_from_neighbors(
+            cfg, sim1, p001, reason="test failure", base_positions_nm=base_pos
+        )

@@ -17,12 +17,29 @@ below that, and a box that shrinks below it during NPT aborts the run.
 from __future__ import annotations
 
 import logging
+import math
 
+import numpy as np
 import openmm
 
 logger = logging.getLogger("engine")
 
 ENGINES = ("openmm", "cupotential")
+
+# Healthy minimized explicit-solvent windows sit at max|F| ~ 1.5e3–3e3 kJ/(mol·nm).
+# cuPotential's GPU minimizer can occasionally exit early without raising, leaving
+# max|F| ~ 1e5–1e6 kJ/(mol·nm) on a tight contact (which then crashes CUDA on step 1).
+MAX_MINIMIZED_FORCE_KJ_PER_MOL_NM = 1.0e4
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+class MinimizationError(RuntimeError):
+    """Raised when energy minimization fails to produce finite, low-force coordinates."""
+
+    pass
 
 # cuPotential's direct-space cell grid needs >= 3 cells per axis of at least
 # one cutoff each: Context creation fails for a box side < 3 x cutoff, and a
@@ -36,10 +53,6 @@ CUPO_MIN_BOX_CUTOFFS = 3.0
 # 3 x cutoff x (1 + CUPO_NPT_MARGIN) for the remaining fluctuation.
 CUPO_FRESH_BOX_SHRINK = 0.15
 CUPO_NPT_MARGIN = 0.02
-
-
-class EngineError(RuntimeError):
-    pass
 
 
 def cupotential_import_error() -> str | None:
@@ -145,6 +158,99 @@ def monte_carlo_barostat(engine: str, pressure, temperature, frequency: int = 25
     return openmm.MonteCarloBarostat(pressure, temperature, frequency)
 
 
+def _atom_label(topology, index: int) -> str:
+    if topology is None:
+        return f"atom#{index}"
+    try:
+        for i, a in enumerate(topology.atoms()):
+            if i == index:
+                return f"{a.residue.name}{a.residue.id}:{a.name} (idx {index})"
+    except Exception:
+        pass
+    return f"atom#{index}"
+
+
+def minimization_diagnostics(sim) -> tuple[float, float, str]:
+    """Return ``(energy_kj, max_force_kj_per_mol_nm, worst_atom_label)`` for
+    ``sim.context``'s current state."""
+    import openmm.unit as unit
+
+    st = sim.context.getState(getEnergy=True, getForces=True)
+    energy_kj = float(st.getPotentialEnergy().value_in_unit(unit.kilojoule_per_mole))
+    forces = np.asarray(
+        st.getForces(asNumpy=True).value_in_unit(
+            unit.kilojoule_per_mole / unit.nanometer
+        ),
+        dtype=float,
+    )
+    if forces.size == 0:
+        return energy_kj, 0.0, "none"
+    mags = np.linalg.norm(forces, axis=1)
+    bad = np.where(~np.isfinite(mags))[0]
+    if bad.size > 0:
+        idx = int(bad[0])
+        return energy_kj, float("nan"), _atom_label(getattr(sim, "topology", None), idx)
+    idx = int(np.argmax(mags))
+    return energy_kj, float(mags[idx]), _atom_label(getattr(sim, "topology", None), idx)
+
+
+def check_minimized_state(
+    sim,
+    *,
+    energy_limit: float | None = None,
+    max_force: float | None = MAX_MINIMIZED_FORCE_KJ_PER_MOL_NM,
+    where: str = "",
+) -> tuple[float, float]:
+    """Verify ``sim`` finished minimization with finite energy and bounded
+    forces; raise :class:`MinimizationError` with diagnostic details otherwise."""
+    energy_kj, max_f, worst = minimization_diagnostics(sim)
+    reasons = []
+    if not math.isfinite(energy_kj):
+        reasons.append(f"non-finite potential energy ({energy_kj})")
+    elif energy_limit is not None and energy_kj >= energy_limit:
+        reasons.append(f"E = {energy_kj:.1f} kJ/mol >= limit {energy_limit:.1f}")
+    if not math.isfinite(max_f):
+        reasons.append(f"non-finite force on {worst}")
+    elif max_force is not None and max_f > max_force:
+        reasons.append(
+            f"max|F| = {max_f:.1f} kJ/(mol·nm) > {max_force:.0f} on {worst}"
+        )
+    if reasons:
+        prefix = f"[{where}] " if where else ""
+        raise MinimizationError(
+            f"{prefix}minimization did not converge: {'; '.join(reasons)} "
+            f"(E = {energy_kj:.1f} kJ/mol, max|F| = {max_f:.1f} kJ/(mol·nm) on {worst})"
+        )
+    return energy_kj, max_f
+
+
+def _stock_minimize_positions(
+    sys_stock, pre, params: dict, tol, max_iterations: int, platform_name: str, props
+):
+    import openmm.unit as unit
+
+    integ = openmm.VerletIntegrator(0.001 * unit.picoseconds)
+    plat = openmm.Platform.getPlatformByName(platform_name)
+    ctx = (
+        openmm.Context(sys_stock, integ, plat, props)
+        if props
+        else openmm.Context(sys_stock, integ, plat)
+    )
+    try:
+        if sys_stock.usesPeriodicBoundaryConditions():
+            ctx.setPeriodicBoxVectors(*pre.getPeriodicBoxVectors())
+        ctx.setPositions(pre.getPositions())
+        ctx_params = ctx.getParameters()
+        for name, val in params.items():
+            if name in ctx_params:
+                ctx.setParameter(name, val)
+        openmm.LocalEnergyMinimizer.minimize(ctx, tol, max_iterations)
+        return ctx.getState(getPositions=True, enforcePeriodicBox=False).getPositions()
+    finally:
+        del ctx
+        del integ
+
+
 def minimize_energy(
     sim,
     *,
@@ -152,15 +258,17 @@ def minimize_energy(
     max_iterations: int = 0,
     stock_system=None,
     where: str = "",
+    max_force: float | None = MAX_MINIMIZED_FORCE_KJ_PER_MOL_NM,
 ) -> bool:
-    """Minimize ``sim`` on its current platform; on a missing-kernel error
-    (e.g. OpenMM's minimizer CPU/Reference fallback hitting a CUDA-only
-    cuPotential force), minimize an equivalent stock-OpenMM Context on CPU
-    and copy the minimized positions back to ``sim.context``.
+    """Minimize ``sim`` on its current platform; on a missing-kernel error or
+    a silent early stall (non-finite energy/force or ``max|F| > max_force``),
+    minimize an equivalent stock-OpenMM Context (CUDA on the same device when
+    ``sim`` is on CUDA, falling back to CPU) and copy the minimized positions
+    back to ``sim.context``.
 
     ``stock_system`` is an unconverted OpenMM ``System`` or a zero-argument
     callable returning one (invoked only if the fallback is needed). Returns
-    True when the CPU fallback was used, False otherwise.
+    True when the stock-OpenMM fallback was used, False otherwise.
     """
     import openmm.unit as unit
 
@@ -169,47 +277,80 @@ def minimize_energy(
         if tolerance is None
         else tolerance
     )
+    plat = sim.context.getPlatform()
+    plat_name = plat.getName()
     pre = None
     params = None
     if stock_system is not None:
         pre = sim.context.getState(getPositions=True, enforcePeriodicBox=False)
         params = dict(sim.context.getParameters())
+
+    fallback_reason = None
     try:
         sim.minimizeEnergy(tolerance=tol, maxIterations=max_iterations)
-        return False
     except openmm.OpenMMException as exc:
-        plat_name = sim.context.getPlatform().getName()
         if (
             stock_system is None
             or plat_name == "CPU"
             or "does not support all required kernels" not in str(exc).lower()
         ):
             raise
-        prefix = f"[{where}] " if where else ""
-        logger.warning(
-            f"{prefix}minimization failed on {plat_name} ({exc}); "
-            f"retrying on CPU with stock OpenMM and restoring positions to {plat_name}"
-        )
+        fallback_reason = str(exc)
+    else:
+        if stock_system is None or plat_name == "CPU":
+            return False
+        energy_kj, max_f, worst = minimization_diagnostics(sim)
+        if not math.isfinite(energy_kj) or not math.isfinite(max_f):
+            fallback_reason = f"non-finite state (E={energy_kj}, max|F|={max_f} on {worst})"
+        elif max_force is not None and max_f > max_force:
+            fallback_reason = (
+                f"stalled at E={energy_kj:.1f} kJ/mol, "
+                f"max|F|={max_f:.1f} kJ/(mol·nm) on {worst}"
+            )
+        else:
+            return False
 
-    sys_cpu = stock_system() if callable(stock_system) else stock_system
-    cpu_integ = openmm.VerletIntegrator(0.001 * unit.picoseconds)
-    cpu_ctx = openmm.Context(
-        sys_cpu, cpu_integ, openmm.Platform.getPlatformByName("CPU")
-    )
-    try:
-        if sys_cpu.usesPeriodicBoundaryConditions():
-            cpu_ctx.setPeriodicBoxVectors(*pre.getPeriodicBoxVectors())
-        cpu_ctx.setPositions(pre.getPositions())
-        cpu_params = cpu_ctx.getParameters()
-        for name, val in params.items():
-            if name in cpu_params:
-                cpu_ctx.setParameter(name, val)
-        openmm.LocalEnergyMinimizer.minimize(cpu_ctx, tol, max_iterations)
-        min_pos = cpu_ctx.getState(
-            getPositions=True, enforcePeriodicBox=False
-        ).getPositions()
-    finally:
-        del cpu_ctx
-        del cpu_integ
-    sim.context.setPositions(min_pos)
+    prefix = f"[{where}] " if where else ""
+    attempts = []
+    if plat_name == "CUDA":
+        props = {}
+        try:
+            dev = plat.getPropertyValue(sim.context, "DeviceIndex")
+            if dev:
+                props["DeviceIndex"] = str(dev)
+        except Exception:
+            pass
+        attempts.append(("CUDA", props))
+    attempts.append(("CPU", {}))
+
+    last_exc = None
+    for fb_plat, fb_props in attempts:
+        logger.warning(
+            f"{prefix}minimization on {plat_name} did not converge ({fallback_reason}); "
+            f"retrying with stock OpenMM on {fb_plat} and restoring positions to {plat_name}"
+        )
+        try:
+            sys_stock = stock_system() if callable(stock_system) else stock_system
+            min_pos = _stock_minimize_positions(
+                sys_stock, pre, params, tol, max_iterations, fb_plat, fb_props
+            )
+            sim.context.setPositions(min_pos)
+            e_after, f_after, worst_after = minimization_diagnostics(sim)
+            if math.isfinite(e_after) and math.isfinite(f_after) and (
+                max_force is None or f_after <= max_force
+            ):
+                logger.info(
+                    f"{prefix}stock OpenMM ({fb_plat}) minimization converged: "
+                    f"E={e_after:.1f} kJ/mol, max|F|={f_after:.1f} kJ/(mol·nm)"
+                )
+                return True
+            fallback_reason = (
+                f"stock {fb_plat} left E={e_after:.1f} kJ/mol, "
+                f"max|F|={f_after:.1f} kJ/(mol·nm) on {worst_after}"
+            )
+        except Exception as exc:
+            last_exc = exc
+            fallback_reason = f"stock {fb_plat} raised {exc}"
+    if last_exc is not None:
+        raise last_exc
     return True
