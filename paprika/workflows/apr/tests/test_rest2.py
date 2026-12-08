@@ -147,23 +147,29 @@ def test_reporter_does_not_perturb_dynamics(tmp_path):
 
 
 def test_default_schedule_ramps():
-    cfg = _cfg(rest2=True, r0=6.0, r1=24.0, pull_offset=0.4)
+    cfg = _cfg(rest2=True, r0=6.0, r1=24.0, pull_offset=0.4, pull_schedule=None)
     s = cfg.rest2_scales()
     temps = [300.0 / x for x in s]
     assert len(s) == 46
-    assert temps[:4] == pytest.approx([300.0, 378.0, 476.2, 600.0], abs=0.1)
-    assert temps[-4:] == pytest.approx([600.0, 476.2, 378.0, 300.0], abs=0.1)
-    assert all(t == pytest.approx(600.0) for t in temps[3:-3])
+    assert temps[:6] == pytest.approx(
+        [300.0, 344.6, 395.9, 454.7, 522.3, 600.0], abs=0.1
+    )
+    assert temps[-6:] == pytest.approx(
+        [600.0, 522.3, 454.7, 395.9, 344.6, 300.0], abs=0.1
+    )
+    assert all(t == pytest.approx(600.0) for t in temps[5:-5])
     assert s[0] == 1.0 and s[-1] == 1.0
-    assert _cfg().rest2_scales() is None
+    assert _cfg(rest2=False).rest2_scales() is None
 
 
 def test_rest2_validation():
-    _cfg(rest2=True, r0=6.0, r1=10.0, pull_offset=0.5).validate()  # 9 windows
-    with pytest.raises(ConfigError, match="needs >= 9 pull windows"):
-        _cfg(rest2=True, r0=6.0, r1=9.5, pull_offset=0.5).validate()
+    _cfg(rest2=True, r0=6.0, r1=12.0, pull_offset=0.5, pull_schedule=None).validate()
+    with pytest.raises(ConfigError, match="needs >= 13 pull windows"):
+        _cfg(
+            rest2=True, r0=6.0, r1=11.5, pull_offset=0.5, pull_schedule=None
+        ).validate()
     with pytest.raises(ConfigError, match="implicit"):
-        _cfg(rest2=True, implicit=True).validate()
+        _cfg(rest2=True, implicit=True, remd=False).validate()
     with pytest.raises(ConfigError, match="rest2_max_temp_K"):
         _cfg(rest2=True, rest2_max_temp_K=300.0).validate()
     with pytest.raises(ConfigError, match="rest2_ramp_windows"):
@@ -247,13 +253,20 @@ def test_analysis_rest2_term_from_disk(tmp_path, monkeypatch):
     monkeypatch.setattr(pr, "create_window_list", lambda g: ["a000"] + names)
     monkeypatch.setattr(analysis, "dcd_frame_count", lambda p: 50)
     T = types.SimpleNamespace(windows_dir=tmp_path)
-    cfg = _cfg(rest2=True, r0=6.0, r1=10.0, pull_offset=0.5)
+    cfg = _cfg(
+        rest2=True,
+        rest2_ramp_windows=3,
+        r0=6.0,
+        r1=10.0,
+        pull_offset=0.5,
+        pull_schedule=None,
+    )
     with pytest.raises(RuntimeError, match="built without REST2"):
         analysis._rest2_for_tag(cfg, T, None, "ud")
     s = cfg.rest2_scales()
     for n, si in zip(names, s):
         _fake_window(tmp_path / n, si, np.full(50, -10.0 * si))
-    res = analysis._rest2_for_tag(_cfg(), T, None, "ud")  # config says off
+    res = analysis._rest2_for_tag(_cfg(rest2=False), T, None, "ud")  # config says off
     w = rest2.trapezoid_weights(np.array(s))
     assert res["W"] == pytest.approx(float(np.dot(w, -10.0 * np.array(s))))
     (tmp_path / "p004" / rest2.DUDS).unlink()

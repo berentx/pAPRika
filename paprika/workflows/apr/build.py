@@ -492,6 +492,7 @@ def solvate_window(
     model_pdb: Path,
     out_dir: Path,
     box: tuple[float, float, float] | None = None,
+    n_ion_pairs: int | None = None,
 ) -> Path:
     """Solvate a single (already-positioned) host+guest+dummy `model_pdb` into
     a box of fixed dimensions `box` under `out_dir`. Produces
@@ -531,6 +532,7 @@ def solvate_window(
         use_hmr=cfg.use_hmr,
         script_prefix="win_solvate",
         label=f"[{out_dir.name}] ",
+        n_ion_pairs=n_ion_pairs,
     )
 
 
@@ -546,6 +548,7 @@ def stage_solvate(cfg: Config, tag: str) -> None:
     if cfg.implicit:
         _prepare_implicit(cfg, tag)
         return
+    shared = cfg.uses_shared_topology()
 
     pad_x, pad_y, pad_z, info = _compute_clearances(cfg)
     pad = (pad_x, pad_y, pad_z)
@@ -558,17 +561,134 @@ def stage_solvate(cfg: Config, tag: str) -> None:
         f"[{tag}] target box ≈ {info['target_box']}; "
         f"clearance = ({pad[0]:.2f}, {pad[1]:.2f}, {pad[2]:.2f}) Å"
     )
+    out_dir = T.complex_dir / "shared_tmp" if shared else T.complex_dir
     solvate(
         leap_inputs(cfg, P, dummy_dir=T.complex_dir),
         T.complex_dir / "apr.pdb",
-        T.complex_dir,
+        out_dir,
         pad,
         ion_conc_m=cfg.ion_conc_m,
         use_hmr=cfg.use_hmr,
         script_prefix="solvate",
         label=f"[{tag}] ",
     )
+    if shared:
+        _center_on_pull_span(cfg, tag, out_dir)
     logger.info(f"[{tag}] solvated (use_hmr={cfg.use_hmr}) → {T.solvated_top}")
+
+
+# ── Shared-topology frame: pull-span centring + PBC margin ───────────────────
+
+# Minimum distance (Å) between the guest centroid and any face of the
+# (NPT-equilibrated) primary cell at every pull target. Wrapped trajectory
+# frames place each molecule's centre in the primary cell, so a guest centroid
+# that crosses a face would be written on the far side of the box while the
+# (non-periodic) dummies stay put.
+PBC_MARGIN_ANG = 3.0
+SHARED_FRAME_JSON = "shared_frame.json"
+
+
+def solute_resnames(cfg: Config) -> tuple[str, ...]:
+    return (cfg.host_resname, cfg.guest_resname, "DM1", "DM2", "DM3")
+
+
+def guest_pull_centroids(cfg: Config, tag: str, structure: pmd.Structure):
+    """Guest centroid (Å) in `structure`'s frame for the bound pose followed
+    by every pull target: the guest is rigidly translated along D1→G1 so
+    D1↔G1 equals the target, exactly as the pull windows are seeded."""
+    g1_name, _ = get_tag_anchors(cfg, tag)
+    xyz = structure.coordinates
+    d1 = [i for i, a in enumerate(structure.atoms) if a.residue.name == "DM1"]
+    g1 = [
+        i
+        for i, a in enumerate(structure.atoms)
+        if a.residue.name == cfg.guest_resname and a.name == g1_name
+    ]
+    guest = [
+        i for i, a in enumerate(structure.atoms) if a.residue.name == cfg.guest_resname
+    ]
+    if len(d1) != 1 or len(g1) != 1 or not guest:
+        raise RuntimeError(f"[{tag}] cannot locate DM1 / G1 ({g1_name}) / guest")
+    axis = xyz[g1[0]] - xyz[d1[0]]
+    r_bound = float(np.linalg.norm(axis))
+    unit_axis = axis / r_bound
+    c0 = xyz[guest].mean(0)
+    out = [c0] + [c0 + (float(r) - r_bound) * unit_axis for r in cfg.pull_distances()]
+    return np.array(out)
+
+
+def wrap_residues(structure: pmd.Structure, box, skip: tuple[str, ...]) -> None:
+    """Translate every residue not in `skip` by whole box vectors so its
+    centroid lies in [0, box) (rectangular box, Å). In place."""
+    L = np.asarray(box[:3], dtype=float)
+    xyz = structure.coordinates
+    for res in structure.residues:
+        if res.name in skip:
+            continue
+        idx = [a.idx for a in res.atoms]
+        c = xyz[idx].mean(0)
+        xyz[idx] -= np.floor(c / L) * L
+    structure.coordinates = xyz
+
+
+def _center_on_pull_span(cfg: Config, tag: str, tmp_dir: Path) -> None:
+    """Shift the freshly solvated shared box (tmp_dir/solvated.*) so the
+    midpoint of the guest's whole path (bound pose through the last pull
+    target) sits at the box centre, re-image the solvent into the primary
+    cell, and move the result into complex/ (prmtop last)."""
+    import json
+    import os
+    import shutil
+
+    T = paths(cfg).tag(tag)
+    s = pmd.load_file(
+        str(tmp_dir / "solvated.prmtop"), str(tmp_dir / "solvated.rst7"), structure=True
+    )
+    L = np.asarray(s.box[:3], dtype=float)
+    cents = guest_pull_centroids(cfg, tag, s)
+    mid = (cents.min(0) + cents.max(0)) / 2.0
+    shift = L / 2.0 - mid
+    s.coordinates = s.coordinates + shift
+    wrap_residues(s, s.box, solute_resnames(cfg))
+    s.save(str(T.solvated_rst7), format="rst7", overwrite=True)
+    s.save(str(T.solvated_pdb), overwrite=True)
+    (T.complex_dir / SHARED_FRAME_JSON).write_text(
+        json.dumps(
+            {"centered_on": "pull_span_midpoint", "shift_ang": shift.tolist()},
+            indent=1,
+        )
+        + "\n"
+    )
+    os.replace(tmp_dir / "solvated.prmtop", T.solvated_top)
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    logger.info(
+        f"[{tag}] shared box centred on the pull-span midpoint "
+        f"(shift {shift[0]:+.2f}, {shift[1]:+.2f}, {shift[2]:+.2f} Å)"
+    )
+
+
+def check_pull_pbc_margin(
+    cfg: Config, tag: str, structure: pmd.Structure, box
+) -> float:
+    """Raise unless the guest centroid stays >= PBC_MARGIN_ANG inside the
+    primary cell [0, box) for the bound pose and every pull target (frame of
+    `structure`, box in Å — pass the smallest box the windows will see, e.g.
+    the NPT-equilibrated one). Returns the smallest margin (Å)."""
+    L = np.asarray(box[:3], dtype=float)
+    cents = guest_pull_centroids(cfg, tag, structure)
+    margin = float(np.min(np.concatenate([cents, L - cents], axis=1)))
+    if margin < PBC_MARGIN_ANG:
+        worst = int(np.argmin(np.min(np.concatenate([cents, L - cents], axis=1), 1)))
+        what = "bound pose" if worst == 0 else f"pull window p{worst - 1:03d}"
+        raise RuntimeError(
+            f"[{tag}] shared topology: the guest centroid of the {what} is "
+            f"{margin:.2f} Å from a face of the {L[0]:.1f} x {L[1]:.1f} x "
+            f"{L[2]:.1f} Å cell (< {PBC_MARGIN_ANG} Å); wrapped trajectory "
+            f"frames would split it from the dummies. Increase margin_ang, or "
+            f"re-initialise the tag with shared_topology/remd on from the start "
+            f"(the shared box is then centred on the pull span)"
+        )
+    return margin
 
 
 def _prepare_implicit(cfg: Config, tag: str) -> None:

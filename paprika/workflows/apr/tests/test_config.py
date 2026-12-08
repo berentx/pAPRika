@@ -139,7 +139,7 @@ def test_single_tag_is_unflipped():
 
 
 def test_uniform_pull_distances():
-    cfg = Config(r0=6.0, r1=8.0, pull_offset=0.5, **ANCHORS)
+    cfg = Config(r0=6.0, r1=8.0, pull_offset=0.5, pull_schedule=None, **ANCHORS)
     np.testing.assert_allclose(cfg.pull_distances(), [6.0, 6.5, 7.0, 7.5, 8.0])
     assert cfg.max_pull_distance() == 8.0
 
@@ -149,6 +149,7 @@ def test_pull_schedule_distances():
         r0=6.0,
         r1=99.0,
         k_dist=6.0,
+        rest2=False,
         pull_schedule=[
             {"r_start": 6.0, "r_end": 7.0, "delta": 0.25},
             {"r_start": 7.0, "r_end": 9.0, "delta": 1.0, "k_dist": 6.0},
@@ -165,9 +166,9 @@ def test_pull_schedule_distances():
 
 
 def test_host_conf_gate_is_the_explicit_flag():
-    # off by default even though host_fc has a non-zero default
-    assert not Config(**ANCHORS).has_host_conformational()
-    assert Config(host_conformational=True, **ANCHORS).has_host_conformational()
+    # on by default; explicitly disabling turns it off even with host_fc > 0
+    assert Config(**ANCHORS).has_host_conformational()
+    assert not Config(host_conformational=False, **ANCHORS).has_host_conformational()
     with pytest.raises(ConfigError, match="host_fc > 0"):
         Config(host_conformational=True, host_fc=0.0, **ANCHORS).validate()
     Config(host_conformational=True, **ANCHORS).validate()
@@ -252,6 +253,21 @@ def test_geometry_restraint_defaults():
     assert c.k_host_angle == 250.0
     assert c.k_angle == 100.0 and c.k_beta == 25.0
     assert c.beta_target == "auto" and c.beta_target_value() == "auto"
+
+
+def test_window_setup_defaults():
+    c = Config()
+    assert c.r0 == 6.0 and c.r1 == 24.0 and c.pull_offset == 0.5
+    assert c.pull_schedule == [
+        {"r_start": 6.0, "r_end": 14.0, "delta": 0.35},
+        {"r_start": 14.0, "r_end": 18.0, "delta": 0.40},
+        {"r_start": 18.0, "r_end": 24.5, "delta": 0.50},
+    ]
+    assert c.k_dist == 4.0
+    assert c.host_conformational is True
+    assert c.rest2 is True and c.rest2_ramp_windows == 5
+    assert c.shared_topology is True and c.remd is True and c.remd_cycle_ps == 2.0
+    assert (c.ns_attach, c.ns_pull, c.ns_release) == (2.0, 5.0, 2.0)
 
 
 @pytest.mark.parametrize(

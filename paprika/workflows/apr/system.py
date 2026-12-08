@@ -57,6 +57,11 @@ def _sync_pdb_box(pdb_path: Path, box_vectors) -> None:
     pdb_path.write_text("".join(out))
 
 
+def _pdb_atom_count(pdb_path: Path) -> int:
+    with open(pdb_path) as f:
+        return sum(1 for line in f if line.startswith(("ATOM", "HETATM")))
+
+
 def create_system(cfg: Config, prmtop: app.AmberPrmtopFile) -> openmm.System:
     """OpenMM system for the complex: PME (0.9 nm) + rigid water in explicit
     solvent; no cutoff + GB (HCT, as the old apr/ --implicit) in implicit."""
@@ -85,12 +90,15 @@ def build_window_system(
     wall_restraints,
     window: str,
     out_xml: Path,
+    dummy_ref_pdb: Path | None = None,
 ) -> None:
     """Build & serialize a single (window) system.xml.
 
     The system's default periodic box is set from the window's rst7 (the
     equilibrated / per-window box), not the prmtop's pre-equilibration box,
-    and the window PDB's CRYST1 is synced to it.
+    and the window PDB's CRYST1 is synced to it. Dummy positional restraints
+    are referenced to `dummy_ref_pdb` (shared topology: one reference for all
+    windows) or else to the window's own system.pdb.
     """
     prmtop = app.AmberPrmtopFile(str(prmtop_path))
     system = create_system(cfg, prmtop)
@@ -109,7 +117,7 @@ def build_window_system(
         _sync_pdb_box(pdb_path, inpcrd.boxVectors)
 
     # Dummy positional restraints
-    apply_positional_restraints(str(pdb_path), system, force_group=15)
+    apply_positional_restraints(str(dummy_ref_pdb or pdb_path), system, force_group=15)
 
     for r in static_restraints:
         apply_dat_restraint(system, r, phase, window_number, force_group=10)
@@ -198,6 +206,16 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
                 f"but the restraints define {n_pull} pull windows"
             )
 
+    shared = cfg.uses_shared_topology()
+    dummy_ref = T.solvated_pdb if shared else None
+    n_ref_atoms = None
+    if shared:
+        n_ref_atoms = app.AmberPrmtopFile(str(active_top)).topology.getNumAtoms()
+        logger.info(
+            f"[{tag}] shared topology: every window on {active_top.name}, "
+            f"dummy restraints referenced to {T.solvated_pdb.name}"
+        )
+
     n_built = 0
     for w in window_list:
         if w.startswith("r") and not cfg.has_host_conformational():
@@ -220,6 +238,18 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
         # translation-seeded and solvated in their OWN box → use the
         # per-window topology. Attach windows reuse the shared bound box.
         win_top = d / "solvated.prmtop"
+        if shared:
+            if win_top.exists():
+                raise RuntimeError(
+                    f"[{tag}/{w}] per-window solvated.prmtop present but the "
+                    f"config uses a shared topology — re-seed the pull windows"
+                )
+            n_win = _pdb_atom_count(pdb)
+            if n_win != n_ref_atoms:
+                raise RuntimeError(
+                    f"[{tag}/{w}] system.pdb has {n_win} atoms but "
+                    f"{active_top.name} has {n_ref_atoms} (shared topology)"
+                )
         window_top = win_top if win_top.exists() else active_top
         build_window_system(
             cfg,
@@ -232,6 +262,7 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
             wall_restraints,
             w,
             out,
+            dummy_ref_pdb=dummy_ref,
         )
         n_built += 1
     logger.info(

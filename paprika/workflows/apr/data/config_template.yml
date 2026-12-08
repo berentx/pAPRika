@@ -51,16 +51,18 @@ share_phases: {}
 attach_fractions: 0.00 0.40 0.80 1.60 2.40 4.00 5.50 8.65 11.80 18.10 24.40 37.00 49.60 74.80 100.00
 release_fractions: 0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 74.80 100.00
 r0: 6.0                      # D1↔G1 distance in the bound state / first pull target (Å)
-r1: 12.0                     # last pull target (Å)
+r1: 24.0                     # last pull target (Å) — clears 9 Å cutoff in bulk
 pull_offset: 0.5             # pull window spacing (Å)
-# Optional non-uniform pull spacing: contiguous zones starting at r0, e.g.
-#   pull_schedule:
-#     - {r_start: 6.0, r_end: 8.0, delta: 0.2}
-#     - {r_start: 8.0, r_end: 14.0, delta: 0.4}
-pull_schedule: null
+# Non-uniform pull spacing: contiguous zones starting at r0 (set to null to
+# use uniform r0..r1 at pull_offset). Default puts 0.35 Å in the cavity-exit
+# zone (6–14 Å) for ~30–35% AsyncRE acceptance, 0.40 Å bridge, 0.50 Å bulk.
+pull_schedule:
+  - {r_start: 6.0,  r_end: 14.0, delta: 0.35}
+  - {r_start: 14.0, r_end: 18.0, delta: 0.40}
+  - {r_start: 18.0, r_end: 24.5, delta: 0.50}
 
 # --- Force constants ----------------------------------------------------------
-k_dist: 6.0                  # D1↔G1 distance (kcal/mol/Å²)
+k_dist: 4.0                  # D1↔G1 distance (kcal/mol/Å²)
 k_angle: 100.0               # D2-D1-G1 angle θ, sets the pull axis (kcal/mol/rad²)
 k_beta: 25.0                 # D1-G1-G2 angle β, guest orientation (kcal/mol/rad²)
 # β target, constant across attach/pull/release: auto (measured in the aligned
@@ -71,7 +73,7 @@ k_host_static: 20.0          # D1↔H1 host-anchor distance (kcal/mol/Å²)
 k_host_angle: 250.0          # the 5 static host angle/dihedral restraints that
                              # hold the host orientation (kcal/mol/rad²); also
                              # applied during the shared equilibration
-host_conformational: false   # true = restrain the host's glycosidic dihedrals:
+host_conformational: true    # true = restrain the host's glycosidic dihedrals:
                              # on during attach, held through pull, removed in
                              # an added release phase. Off = no release phase.
 host_fc: 6.0                 # their force constant (kcal/mol/rad²); used only
@@ -97,8 +99,8 @@ equil_restraint_k: 5.0       # guest heavy-atom positional restraint (kcal/mol/�
 # --- Production ---------------------------------------------------------------
 use_hmr: true                # hydrogen mass repartitioning → 4 fs (else 2 fs)
 temperature_K: 300.0
-ns_attach: 10.0              # production per window (ns), by phase; used by
-ns_pull: 10.0                # `run` unless --ns is given on the command line
+ns_attach: 2.0               # production per window (ns), by phase (~0.8–1.0 kcal/mol
+ns_pull: 5.0                 # SEM); used by `run` unless --ns is given on the CLI
 ns_release: 2.0              # (release exists only with host_conformational)
 window_equil_ps: 500.0       # per-window restrained equilibration (ps, 2 fs)
 checkpoint_ps: 1000.0        # production checkpoint interval (ps)
@@ -116,9 +118,25 @@ engine: openmm
 # at the last pull window. The scaling work (∫<dU/ds> ds, from dU/ds recorded
 # every frame) is added to the pull and reported as fe_rest2. Needs
 # >= 2*rest2_ramp_windows + 3 pull windows; explicit solvent only.
-rest2: false
+rest2: true
 rest2_max_temp_K: 600.0
-rest2_ramp_windows: 3       # 3 → 300, 378, 476, 600 K
+rest2_ramp_windows: 5       # 5 → 300, 345, 396, 455, 523, 600 K
+
+# --- Shared topology / replica exchange --------------------------------------
+# shared_topology: every pull window is trimmed to the water count, ions and
+# atom order of <tag>/complex/solvated.prmtop and shares its dummy reference
+# coordinates (one Hamiltonian family across attach + pull). Implied by remd.
+# remd: asynchronous Hamiltonian replica exchange over the attach + pull
+# windows of each tag (release windows still run on their own); explicit
+# solvent only. remd_cycle_ps: MD between exchange attempts; must divide the
+# 10 ps frame spacing (1, 2, 2.5, 5 or 10). `run --window` subsets are
+# rejected with remd: true. Windows checkpoint in the usual files, so remd can
+# be switched off (and on) between runs — keep shared_topology: true then, since
+# init refuses to mix seeding modes. Frames written before switching remd on stay
+# in each window's production.dcd (and are analysed with the rest).
+shared_topology: true
+remd: true
+remd_cycle_ps: 2.0
 
 # --- Dispatch -----------------------------------------------------------------
 cuda_gpus:

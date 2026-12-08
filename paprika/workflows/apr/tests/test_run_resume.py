@@ -89,7 +89,14 @@ def window(tmp_path):
 def cfg():
     # 2 fs (no HMR) → 5000 steps per 10 ps frame; checkpoint every 2 frames.
     return Config(
-        h1="A", h2="B", h3="C", platform="Reference", use_hmr=False, checkpoint_ps=20.0
+        h1="A",
+        h2="B",
+        h3="C",
+        platform="Reference",
+        use_hmr=False,
+        checkpoint_ps=20.0,
+        rest2=False,
+        remd=False,
     )
 
 

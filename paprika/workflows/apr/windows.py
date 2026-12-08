@@ -19,6 +19,7 @@ pull window.
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 from pathlib import Path
@@ -29,8 +30,16 @@ from rdkit import Chem
 
 from paprika.io import save_restraints
 
+from ..common.leap import WATER_RESNAMES
 from ..common.param import GLUCOPYRANOSE
-from .build import get_tag_anchors, solvate_window, target_box
+from .build import (
+    check_pull_pbc_margin,
+    get_tag_anchors,
+    solute_resnames,
+    solvate_window,
+    target_box,
+    wrap_residues,
+)
 from .config import Config
 from .paths import paths
 from .restraints import (
@@ -285,6 +294,217 @@ def _seed_pull_windows_by_translation(cfg: Config, tag: str, masks: dict) -> Non
         )
 
 
+# ── Shared-topology pull-window seeding ──────────────────────────────────────
+
+# Box growth (Å per side) per retry when a per-window tleap box holds fewer
+# waters than the reference.
+SHARED_PAD_STEP_ANG = 0.5
+SHARED_PAD_TRIES = 8
+
+
+def _residue_signature(structure: pmd.Structure) -> list:
+    return [(r.name, tuple(a.name for a in r.atoms)) for r in structure.residues]
+
+
+def _ion_pairs(structure: pmd.Structure) -> int:
+    names = [r.name for r in structure.residues]
+    return min(names.count("Na+"), names.count("Cl-"))
+
+
+def shared_reference(cfg: Config, tag: str) -> dict:
+    """What every shared-topology window must reproduce: the reference
+    structure (complex/solvated.*), its water count, ion pairs, non-water
+    residue signature and dummy coordinates (Å)."""
+    T = paths(cfg).tag(tag)
+    ref = pmd.load_file(str(T.solvated_top), str(T.solvated_rst7), structure=True)
+    return reference_info(ref)
+
+
+def reference_info(ref: pmd.Structure) -> dict:
+    """See shared_reference()."""
+    is_wat = [r.name in WATER_RESNAMES for r in ref.residues]
+    first_wat = is_wat.index(True) if any(is_wat) else len(is_wat)
+    if any(not w for w in is_wat[first_wat:]):
+        raise RuntimeError("shared reference: waters are not the last residues")
+    dummies = [i for i, a in enumerate(ref.atoms) if a.residue.name.startswith("DM")]
+    return {
+        "structure": ref,
+        "n_waters": sum(is_wat),
+        "ion_pairs": _ion_pairs(ref),
+        "head": _residue_signature(ref)[:first_wat],
+        "n_head_atoms": sum(len(r.atoms) for r in ref.residues[:first_wat]),
+        "water_sig": (_residue_signature(ref)[first_wat] if any(is_wat) else None),
+        "dummy_idx": dummies,
+        "dummy_xyz": ref.coordinates[dummies],
+        "box": np.asarray(ref.box[:3], dtype=float),
+    }
+
+
+def _farthest_waters(cfg: Config, win: pmd.Structure, box, n_strip: int) -> set:
+    """Indices (into win.residues) of the `n_strip` waters whose oxygen is
+    farthest (minimum image) from the host + guest heavy atoms."""
+    from scipy.spatial import cKDTree
+
+    if n_strip <= 0:
+        return set()
+    L = np.asarray(box[:3], dtype=float)
+    xyz = np.mod(win.coordinates, L)
+    solute = [
+        a.idx
+        for a in win.atoms
+        if a.residue.name in (cfg.host_resname, cfg.guest_resname)
+        and a.atomic_number > 1
+    ]
+    waters = [r for r in win.residues if r.name in WATER_RESNAMES]
+    oxy = [r.atoms[0].idx for r in waters]
+    d, _ = cKDTree(xyz[solute], boxsize=L).query(xyz[oxy], k=1)
+    far = np.argsort(-d, kind="stable")[:n_strip]
+    return {waters[i].idx for i in far}
+
+
+def shared_window_coords(cfg: Config, tag: str, ref: dict, win: pmd.Structure):
+    """Coordinates (Å, reference atom order), box and water count of a
+    per-window tleap box `win` after aligning its dummies to the reference,
+    re-imaging the solvent and trimming the farthest waters to the reference
+    count; None if it holds fewer waters than the reference."""
+    is_wat = [r.name in WATER_RESNAMES for r in win.residues]
+    first_wat = is_wat.index(True) if any(is_wat) else len(is_wat)
+    head = _residue_signature(win)[:first_wat]
+    if head != ref["head"]:
+        raise RuntimeError(
+            f"[{tag}] shared topology: a window's solute/ion residues differ "
+            f"from the reference complex/solvated.prmtop"
+        )
+    n_wat = sum(is_wat)
+    if n_wat < ref["n_waters"]:
+        return None
+    sig = _residue_signature(win)
+    if any(sig[i] != ref["water_sig"] for i in range(first_wat, len(sig))):
+        raise RuntimeError(f"[{tag}] shared topology: unexpected water layout")
+
+    dummies = [i for i, a in enumerate(win.atoms) if a.residue.name.startswith("DM")]
+    if dummies != ref["dummy_idx"]:
+        raise RuntimeError(f"[{tag}] shared topology: dummy atoms out of order")
+    xyz = win.coordinates
+    shift = ref["dummy_xyz"][0] - xyz[dummies[0]]
+    dev = np.abs(xyz[dummies] + shift - ref["dummy_xyz"]).max()
+    if dev > 0.01:
+        raise RuntimeError(
+            f"[{tag}] shared topology: window dummies are not a rigid "
+            f"translation of the reference dummies (max dev {dev:.3f} Å)"
+        )
+    win.coordinates = xyz + shift
+    box = np.asarray(win.box[:3], dtype=float)
+    wrap_residues(win, box, solute_resnames(cfg))
+    strip = _farthest_waters(cfg, win, box, n_wat - ref["n_waters"])
+    keep = [
+        a.idx
+        for a in win.atoms
+        if a.residue.idx < first_wat or a.residue.idx not in strip
+    ]
+    out = win.coordinates[keep]
+    out[ref["dummy_idx"]] = ref["dummy_xyz"]  # bit-identical dummy frame
+    return out, box, n_wat
+
+
+def _seed_pull_windows_shared(cfg: Config, tag: str, masks: dict) -> None:
+    """Shared-topology pull seeding: per window, translate the guest along
+    D1→G1 (as the independent scheme), solvate in the reference box size
+    (target_box) with the reference ion pairs (growing the box by SHARED_PAD_STEP_ANG
+    until it holds >= N_ref waters), rigidly align the dummies to the
+    reference dummies, re-image the solvent, strip the farthest excess
+    waters, and write system.{pdb,rst7} on complex/solvated.prmtop's atom
+    order. No per-window prmtop is left behind."""
+    T = paths(cfg).tag(tag)
+    ref = shared_reference(cfg, tag)
+    equil = pmd.load_file(str(T.solvated_top), str(T.equil_rst7), structure=True)
+    box_min = np.minimum(ref["box"], np.asarray(equil.box[:3], dtype=float))
+    margin = check_pull_pbc_margin(cfg, tag, ref["structure"], box_min)
+    logger.info(
+        f"[{tag}] shared topology: N_ref = {ref['n_waters']} waters, "
+        f"{ref['ion_pairs']} ion pairs; reference box "
+        f"{ref['box'][0]:.1f} x {ref['box'][1]:.1f} x {ref['box'][2]:.1f} Å; "
+        f"guest PBC margin >= {margin:.1f} Å"
+    )
+
+    struct = pmd.load_file(str(T.vac_top), str(T.vac_rst7), structure=True)
+    D1_idx = _resolve_atom_idx(struct, masks["D1"])
+    G1_idx = _resolve_atom_idx(struct, masks["G1"])
+    coords0 = struct.coordinates.copy()
+    axis = coords0[G1_idx] - coords0[D1_idx]
+    r_bound = float(np.linalg.norm(axis))
+    axis_unit = axis / r_bound
+    guest_idx = [
+        i for i, a in enumerate(struct.atoms) if a.residue.name == cfg.guest_resname
+    ]
+
+    for alpha, r_target in enumerate(cfg.pull_distances()):
+        out_dir = T.windows_dir / f"p{alpha:03d}"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if (out_dir / "solvated.prmtop").exists():
+            raise RuntimeError(
+                f"[{tag}/{out_dir.name}] has a per-window solvated.prmtop "
+                f"(independent seeding) — cannot mix with shared topology"
+            )
+        if (out_dir / "system.rst7").exists():
+            continue
+        delta = float(r_target) - r_bound
+        new_coords = coords0.copy()
+        new_coords[guest_idx] = coords0[guest_idx] + delta * axis_unit
+        win = pmd.load_file(str(T.vac_top), structure=True)
+        win.coordinates = new_coords
+        work = out_dir / "shared_seed"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
+        model_pdb = work / "apr.pdb"
+        win.save(str(model_pdb), overwrite=True)
+
+        # Request the reference's box (tleap's result exceeds the request by
+        # its own solute-extent buffer, exactly as for the reference).
+        box = tuple(float(x) for x in target_box(cfg))
+        got = None
+        for _ in range(SHARED_PAD_TRIES):
+            for f in work.glob("solvated.*"):
+                f.unlink()
+            solvate_window(
+                cfg,
+                T.complex_dir,
+                model_pdb,
+                work,
+                box=box,
+                n_ion_pairs=ref["ion_pairs"],
+            )
+            win_s = pmd.load_file(
+                str(work / "solvated.prmtop"),
+                str(work / "solvated.rst7"),
+                structure=True,
+            )
+            got = shared_window_coords(cfg, tag, ref, win_s)
+            if got is not None:
+                break
+            box = tuple(b + SHARED_PAD_STEP_ANG for b in box)
+        if got is None:
+            raise RuntimeError(
+                f"[{tag}/{out_dir.name}] could not reach {ref['n_waters']} "
+                f"waters after {SHARED_PAD_TRIES} box enlargements"
+            )
+        xyz, wbox, n_wat = got
+        out = pmd.load_file(str(T.solvated_top), structure=True)
+        out.coordinates = xyz
+        out.box = [wbox[0], wbox[1], wbox[2], 90.0, 90.0, 90.0]
+        tmp_pdb, tmp_rst = out_dir / "system_tmp.pdb", out_dir / "system_tmp.rst7"
+        out.save(str(tmp_pdb), overwrite=True)
+        out.save(str(tmp_rst), format="rst7", overwrite=True)
+        tmp_pdb.replace(out_dir / "system.pdb")
+        tmp_rst.replace(out_dir / "system.rst7")
+        shutil.rmtree(work, ignore_errors=True)
+        logger.info(
+            f"[{tag}]   p{alpha:03d}: guest translated {delta:+.2f} Å → "
+            f"D1↔G1={r_target:.2f} Å; {n_wat} → {ref['n_waters']} waters, "
+            f"box {wbox[0]:.1f} x {wbox[1]:.1f} x {wbox[2]:.1f} Å (shared topology)"
+        )
+
+
 def _stage_snapshots_for_other_phases(cfg: Config, tag: str) -> None:
     """Attach windows reuse equil.{pdb,rst7} (shared box); release windows reuse
     the last pull window."""
@@ -330,8 +550,19 @@ def stage_windows(cfg: Config, tag: str) -> None:
     solvation, stage attach/release snapshots. Idempotent."""
     P = paths(cfg)
     T = P.tag(tag)
+    mode = seeding_mode(cfg)
 
     if T.pull_done.exists():
+        done_mode = read_seeding_mode(T)
+        if done_mode != mode:
+            raise RuntimeError(
+                f"[{tag}] pull windows were seeded with {done_mode!r} topology "
+                f"but the config asks for {mode!r} (shared_topology / remd). "
+                f"Re-seeding replaces the pull windows' coordinates and atoms: "
+                f"delete {T.pull_done}, the pull (p*) and release (r*) window "
+                f"directories and every system.xml under {T.windows_dir}, then "
+                f"rerun init — or restore the config"
+            )
         logger.info(f"[{tag}] pull.done present — skipping pull-window seeding")
         return
     if not T.equil_rst7.exists():
@@ -340,8 +571,26 @@ def stage_windows(cfg: Config, tag: str) -> None:
     # Always (re)build restraints — fast, idempotent JSON write.
     static, host_conf, guest, masks, windows, _, _ = _build_restraints_for_tag(cfg, tag)
 
-    _seed_pull_windows_by_translation(cfg, tag, masks)
+    if mode == "shared":
+        _seed_pull_windows_shared(cfg, tag, masks)
+    else:
+        _seed_pull_windows_by_translation(cfg, tag, masks)
     _stage_snapshots_for_other_phases(cfg, tag)
 
-    T.pull_done.write_text("done\n")
+    T.pull_done.write_text(json.dumps({"seeding": mode}) + "\n")
     logger.info(f"[{tag}] pull-window seeding complete; sentinel → {T.pull_done}")
+
+
+def seeding_mode(cfg: Config) -> str:
+    """'shared' (shared-topology pull windows) or 'independent'."""
+    return "shared" if cfg.uses_shared_topology() else "independent"
+
+
+def read_seeding_mode(T) -> str:
+    """Seeding mode recorded in <tag>/pull.done; the legacy plain-text
+    sentinel means 'independent'."""
+    text = T.pull_done.read_text().strip()
+    try:
+        return str(json.loads(text)["seeding"])
+    except (ValueError, KeyError, TypeError):
+        return "independent"

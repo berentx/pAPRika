@@ -37,6 +37,10 @@ TAGS = {
     "single": {"flip_guest": False, "d0_sign": -1},
 }
 
+# DCD frame spacing (ps) of production trajectories (and REST2 dU/ds records).
+# The step interval follows the timestep, so frames stay FRAME_PS apart.
+FRAME_PS = 10.0
+
 
 @dataclass
 class Config:
@@ -65,13 +69,14 @@ class Config:
         "0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 " "74.80 100.00"
     )
     r0: float = 6.0  # initial D1↔G1 distance (Å) — first pull target
-    r1: float = 12.0  # final D1↔G1 distance (Å)
+    r1: float = 24.0  # final D1↔G1 distance (Å) — clears 9 Å cutoff in bulk
     pull_offset: float = (
         0.5  # pull window spacing (Å) — ignored when pull_schedule is set
     )
 
     # Adaptive pull-window schedule (overrides r1/pull_offset for pull
-    # windows when set). List of zone dicts, each with:
+    # windows when set; set to null to use uniform r0..r1 at pull_offset).
+    # List of zone dicts, each with:
     #   r_start (Å), r_end (Å), delta (Å spacing), optional k_dist
     # Zones must be contiguous, ascending, and start at r0. Window targets
     # are arange(r_start, r_end, delta) per zone, so the last target is the
@@ -79,13 +84,18 @@ class Config:
     # k_dist (non-uniform pull force constants are rejected: attach ends at
     # k_dist and the TI analysis assumes one pull force constant).
     #
-    #   pull_schedule:
-    #     - {r_start: 6.0, r_end: 8.0,  delta: 0.2}
-    #     - {r_start: 8.0, r_end: 14.0, delta: 0.4}
-    pull_schedule: Optional[List] = None
+    # Default: 0.35 Å in the cavity-exit zone (6–14 Å) for ~30–35% AsyncRE
+    # acceptance, 0.40 Å bridge (14–18 Å), 0.50 Å bulk tail (18–24 Å).
+    pull_schedule: Optional[List] = field(
+        default_factory=lambda: [
+            {"r_start": 6.0, "r_end": 14.0, "delta": 0.35},
+            {"r_start": 14.0, "r_end": 18.0, "delta": 0.40},
+            {"r_start": 18.0, "r_end": 24.5, "delta": 0.50},
+        ]
+    )
 
     # Force constants
-    k_dist: float = 6.0  # kcal/mol/Å² — distance pull force constant (uniform fallback)
+    k_dist: float = 4.0  # kcal/mol/Å² — distance pull force constant (uniform fallback)
     k_angle: float = 100.0  # kcal/mol/rad² — D2-D1-G1 (θ, pull-axis) angle
     # Guest orientation angle β = D1-G1-G2. beta_target: "auto" (measured in
     # the aligned build pose; >= 170° snaps to 180°), a constant angle in
@@ -96,10 +106,10 @@ class Config:
     k_host_static: float = 20.0  # kcal/mol/Å² — D1↔H1 host-anchor distance
     # kcal/mol/rad² — the 5 static host angle/dihedral (orientation) restraints
     k_host_angle: float = 250.0
-    # Host conformational (glycosidic dihedral) restraints. Off by default.
-    # When on they are switched on during attach, held through pull and
-    # removed in the release phase, so enabling them adds release windows.
-    host_conformational: bool = False
+    # Host conformational (glycosidic dihedral) restraints. On by default
+    # (prevents slow macrocycle conformational drift for bulky guests).
+    # Switched on during attach, held through pull and removed in release.
+    host_conformational: bool = True
     host_fc: float = 6.0  # kcal/mol/rad² — used only if host_conformational
     # Must be 0: flat-bottom host dihedrals are not implemented correctly
     # (validation rejects > 0).
@@ -137,10 +147,10 @@ class Config:
     use_hmr: bool = True
     temperature_K: float = 300.0
     # Production length per window (ns), by phase. `run` uses these unless
-    # `--ns` is given. Release only measures the cost of restraining the free
-    # host, so it is short by default.
-    ns_attach: float = 10.0
-    ns_pull: float = 10.0
+    # `--ns` is given. Sized for ~0.8–1.0 kcal/mol total ΔG SEM (pull carries
+    # ~85% of the variance; attach and release converge well by 2 ns).
+    ns_attach: float = 2.0
+    ns_pull: float = 5.0
     ns_release: float = 2.0
     # Per-window restrained equilibration before production (ps, 2 fs step).
     window_equil_ps: float = 500.0
@@ -167,9 +177,25 @@ class Config:
     # release windows are unscaled. The free-energy cost of changing the
     # scaling is integrated from dU/ds recorded during production (analysis
     # reports it as fe_rest2). Explicit solvent only.
-    rest2: bool = False
+    rest2: bool = True
     rest2_max_temp_K: float = 600.0
-    rest2_ramp_windows: int = 3
+    rest2_ramp_windows: int = 5
+
+    # Shared topology: every pull window gets exactly the atoms (same water
+    # count, ions and residue order) of <tag>/complex/solvated.prmtop and the
+    # same dummy reference coordinates, so all attach + pull windows are one
+    # Hamiltonian family that differs only in restraint parameters (and REST2
+    # scale). Needed by replica exchange; implied by remd: true. Pull windows
+    # are still seeded by translating the guest and solvated per window
+    # (then trimmed to the reference water count). No effect with implicit.
+    shared_topology: bool = True
+    # Asynchronous Hamiltonian replica exchange over the attach + pull
+    # windows of each tag (release windows still run independently). Needs
+    # explicit solvent; implies shared_topology. remd_cycle_ps is the MD
+    # length between exchange attempts and must divide the 10 ps DCD frame
+    # spacing (1, 2, 2.5, 5 or 10 ps).
+    remd: bool = True
+    remd_cycle_ps: float = 2.0
 
     # Random seed for analysis bootstrapping and orientation-averaging MC,
     # so repeated analysis is reproducible.
@@ -319,6 +345,7 @@ class Config:
         errors += self._share_phases_errors()
         errors += self._engine_errors()
         errors += self._rest2_errors()
+        errors += self._remd_errors()
         if errors:
             raise ConfigError("invalid config:\n  - " + "\n  - ".join(errors))
 
@@ -438,6 +465,46 @@ class Config:
                 f"schedule has {n_pull}"
             )
         return errs
+
+    def _remd_errors(self) -> list[str]:
+        errs = []
+        for k in ("shared_topology", "remd"):
+            if not isinstance(getattr(self, k), bool):
+                errs.append(f"{k} must be true or false")
+        if errs or not self.remd:
+            return errs
+        if self.implicit:
+            errs.append(
+                "remd: true is not supported with implicit: true; use explicit "
+                "solvent"
+            )
+        c = self.remd_cycle_ps
+        if not _is_positive_number(c):
+            return errs + ["remd_cycle_ps must be a positive number of ps"]
+        n = FRAME_PS / float(c)
+        if abs(n - round(n)) > 1e-9:
+            errs.append(
+                f"remd_cycle_ps ({c}) must divide the {FRAME_PS:g} ps frame "
+                f"spacing evenly (e.g. 1, 2, 2.5, 5 or 10)"
+            )
+        for dt in (self.timestep_ps(), self.timestep_ps() / 2.0):
+            steps = float(c) / dt
+            if abs(steps - round(steps)) > 1e-6:
+                errs.append(
+                    f"remd_cycle_ps ({c}) is not a whole number of "
+                    f"{dt * 1000:g} fs steps"
+                )
+                break
+        return errs
+
+    def uses_shared_topology(self) -> bool:
+        """Pull windows share complex/solvated.prmtop (and the dummy
+        reference): shared_topology: true or remd: true, explicit solvent
+        only (implicit windows already share one topology)."""
+        return bool(self.shared_topology or self.remd) and not self.implicit
+
+    def remd_cycles_per_frame(self) -> int:
+        return int(round(FRAME_PS / float(self.remd_cycle_ps)))
 
     def rest2_scales(self) -> list[float] | None:
         """REST2 scaling factor s = T0 / T_eff for every pull window (in

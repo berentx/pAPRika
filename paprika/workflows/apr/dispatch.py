@@ -104,6 +104,41 @@ def _entry_run(
     run_window(cfg, tag, window, ns, gpu_index)
 
 
+def _entry_equil(
+    tag: str,
+    window: str,
+    gpu_index: str,
+    cwd_str: str,
+    config_dict: dict,
+    log_path_str: str,
+) -> None:
+    """Subprocess entry: minimize + restrained equilibration of one window
+    (no production) — the REMD ladder is equilibrated before exchange starts."""
+    os.chdir(cwd_str)
+    sys.stdout = open(log_path_str, "w", buffering=1)
+    sys.stderr = sys.stdout
+
+    import logging as _logging
+
+    _logging.basicConfig(
+        level=_logging.INFO,
+        format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
+        datefmt="%H:%M:%S",
+        stream=sys.stdout,
+        force=True,
+    )
+
+    cfg = Config.from_dict(config_dict)
+
+    from .paths import paths
+    from .run import _run_minimize_and_equil
+
+    d = paths(cfg).tag(tag).windows_dir / window
+    if not (d / "system.xml").exists():
+        raise RuntimeError(f"[{tag}/{window}] system.xml missing — run init")
+    _run_minimize_and_equil(cfg, d, gpu_index)
+
+
 class JobsFailed(RuntimeError):
     """Raised by the pools when at least one worker exited non-zero."""
 
@@ -229,3 +264,10 @@ def run_window_pool(cfg: Config, jobs_specs: list[tuple], log_dir: Path) -> None
     log_dir.mkdir(parents=True, exist_ok=True)
     jobs = [(spec, log_dir / f"run_{spec[0]}_{spec[1]}.log") for spec in jobs_specs]
     _dispatch_loop(cfg, jobs, _entry_run, label="run")
+
+
+def run_equil_pool(cfg: Config, jobs_specs: list[tuple], log_dir: Path) -> None:
+    """jobs_specs: list of (tag, window) tuples — minimize + equilibrate only."""
+    log_dir.mkdir(parents=True, exist_ok=True)
+    jobs = [(spec, log_dir / f"equil_{spec[0]}_{spec[1]}.log") for spec in jobs_specs]
+    _dispatch_loop(cfg, jobs, _entry_equil, label="equil")

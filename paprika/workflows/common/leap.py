@@ -122,6 +122,7 @@ def solvate(
     use_hmr: bool,
     script_prefix: str = "solvate",
     label: str = "",
+    n_ion_pairs: Optional[int] = None,
 ) -> Path:
     """Solvate `model_pdb` in a TIP3P box with per-axis clearance `pad` (Å) and
     add Na+/Cl- at `ion_conc_m`. Produces out_dir/solvated.{prmtop,rst7,pdb}.
@@ -136,27 +137,34 @@ def solvate(
     Outputs are written under temporary names and renamed into place only
     after HMR, prmtop last, so an existing solvated.prmtop always means
     "solvated and (if requested) repartitioned".
+
+    `n_ion_pairs` fixes the number of Na+/Cl- pairs (on top of the
+    neutralizing ions) and skips pass 1 — used to reproduce another box's
+    exact ion content.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     sol_top = out_dir / "solvated.prmtop"
     sol_rst = out_dir / "solvated.rst7"
     sol_pdb = out_dir / "solvated.pdb"
 
-    # Pass 1 — count waters to compute n_ions.
-    pre_top = out_dir / "pass1.prmtop"
-    run_tleap(
-        _solvate_lines(inp, model_pdb, pad, 0, "pass1", save_pdb=False),
-        out_dir,
-        f"{script_prefix}1.tleap.in",
-        pre_top,
-    )
-    pre = pmd.load_file(str(pre_top))
-    n_waters = sum(1 for r in pre.residues if r.name in WATER_RESNAMES)
-    n_ions = ion_pairs_for(n_waters, ion_conc_m)
-    logger.info(
-        f"{label}pass1 waters={n_waters}; adding {n_ions} Na+/Cl- "
-        f"(target {ion_conc_m} M)"
-    )
+    if n_ion_pairs is None:
+        # Pass 1 — count waters to compute n_ions.
+        pre_top = out_dir / "pass1.prmtop"
+        run_tleap(
+            _solvate_lines(inp, model_pdb, pad, 0, "pass1", save_pdb=False),
+            out_dir,
+            f"{script_prefix}1.tleap.in",
+            pre_top,
+        )
+        pre = pmd.load_file(str(pre_top))
+        n_waters = sum(1 for r in pre.residues if r.name in WATER_RESNAMES)
+        n_ions = ion_pairs_for(n_waters, ion_conc_m)
+        logger.info(
+            f"{label}pass1 waters={n_waters}; adding {n_ions} Na+/Cl- "
+            f"(target {ion_conc_m} M)"
+        )
+    else:
+        n_ions = int(n_ion_pairs)
 
     # Pass 2 — single tleap shot: solvate + ions + save (preserves CRYST1).
     tmp = "solvated_tmp"

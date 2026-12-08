@@ -36,8 +36,8 @@ from ..common.openmm_run import (
     truncate_dcd,
 )
 from . import rest2
-from .config import Config
-from .dispatch import run_window_pool
+from .config import FRAME_PS, Config  # noqa: F401 (FRAME_PS: tests patch it)
+from .dispatch import JobsFailed, run_equil_pool, run_window_pool
 from .paths import paths
 from .restraints import check_phase_sharing
 
@@ -254,7 +254,9 @@ def _donor_solute_pose(cfg: Config, window_dir: Path, topology, n_solute: int):
                 try:
                     pos = _load_donor_positions_nm(p)
                 except Exception as exc:
-                    logger.warning(f"[{name}] failed to read donor {cand.name}/{src}: {exc}")
+                    logger.warning(
+                        f"[{name}] failed to read donor {cand.name}/{src}: {exc}"
+                    )
                     continue
                 if len(pos) < n_solute or not np.all(np.isfinite(pos[:n_solute])):
                     continue
@@ -496,7 +498,6 @@ def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> No
     )
 
 
-FRAME_PS = 10.0  # DCD frame spacing (ps); the step interval follows the timestep
 CHECKPOINT = "production.chk"  # JSON: {"frames": N, "state": <State XML>}
 
 
@@ -850,6 +851,9 @@ def stage_run(cfg: Config, args) -> None:
     window fails."""
     P = paths(cfg)
     check_phase_sharing(cfg, P, args.tags)
+    if cfg.remd:
+        _stage_run_remd(cfg, args)
+        return
     jobs = _enumerate_jobs(cfg, args.tags, args.window, args.ns)
     if not jobs:
         logger.info(
@@ -858,3 +862,82 @@ def stage_run(cfg: Config, args) -> None:
         return
     logger.info(f"dispatching {len(jobs)} (tag, window) jobs")
     run_window_pool(cfg, jobs, log_dir=P.root / "logs")
+
+
+def _stage_run_remd(cfg: Config, args) -> None:
+    """remd: true — equilibrate every attach + pull window, run AsyncRE over
+    each tag's attach + pull ladder, then the release windows (if any) on the
+    ordinary per-window pool. Raises JobsFailed listing every failure."""
+    from . import remd
+
+    if args.window != "all":
+        raise RuntimeError(
+            f"--window {args.window!r} is not supported with remd: true: the "
+            f"attach + pull windows of a tag run as one replica-exchange ladder. "
+            f"Run all windows, or set remd: false to run a subset independently"
+        )
+    P = paths(cfg)
+    log_dir = P.root / "logs"
+    failed: list = []
+    ladders = {}
+    eq_jobs = []
+    for tag in args.tags:
+        T = P.tag(tag)
+        if not T.windows_dir.exists():
+            raise RuntimeError(f"[{tag}] no windows directory — run init first")
+        if not T.pull_done.exists() or _seeding_mode(T) != "shared":
+            raise RuntimeError(
+                f"[{tag}] remd: true needs shared-topology pull windows; this "
+                f"tag was initialised without them — re-run init with remd on "
+                f"(see the init error for which files to remove)"
+            )
+        ladder = remd.ladder_windows(cfg, tag)
+        ladders[tag] = ladder
+        for w in ladder:
+            d = T.windows_dir / w
+            if not (d / "system.xml").exists():
+                raise RuntimeError(f"[{tag}/{w}] system.xml missing — run init")
+            w_ns = cfg.phase_ns(w) if args.ns is None else float(args.ns)
+            if _production_complete(d, w_ns):
+                continue
+            if not (d / "equilibration.rst").exists() and completed_frames(d) == 0:
+                eq_jobs.append((tag, w))
+    bad_tags = set()
+    if eq_jobs:
+        logger.info(f"REMD: equilibrating {len(eq_jobs)} ladder window(s)")
+        try:
+            run_equil_pool(cfg, eq_jobs, log_dir)
+        except JobsFailed as exc:
+            failed += exc.failed
+            bad_tags = {lbl.split("/")[0] for lbl, _, _ in exc.failed}
+    for tag in args.tags:
+        if tag in bad_tags:
+            logger.error(f"[{tag}] REMD skipped: ladder equilibration failed")
+            continue
+        try:
+            remd.run_tag_remd(cfg, tag, ns=args.ns, log_dir=log_dir)
+        except Exception as exc:
+            logger.exception(f"[{tag}] REMD failed: {exc}")
+            failed.append((f"{tag}/remd", 1, str(log_dir / f"remd_{tag}_w*.log")))
+    rel = [
+        j
+        for j in _enumerate_jobs(cfg, args.tags, "all", args.ns)
+        if j[1] not in ladders.get(j[0], ())
+    ]
+    if rel:
+        logger.info(f"dispatching {len(rel)} non-ladder (tag, window) jobs")
+        try:
+            run_window_pool(cfg, rel, log_dir=log_dir)
+        except JobsFailed as exc:
+            failed += exc.failed
+    if failed:
+        lines = "\n".join(
+            f"  {lbl}: exitcode={c}, log: {log}" for lbl, c, log in failed
+        )
+        raise JobsFailed(f"[run] {len(failed)} REMD job(s) failed:\n{lines}", failed)
+
+
+def _seeding_mode(T) -> str:
+    from .windows import read_seeding_mode
+
+    return read_seeding_mode(T)
