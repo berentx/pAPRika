@@ -68,6 +68,14 @@ LIGHT_DOWNLOAD_PATTERNS = (
 
 _IMAGE_LINE_RE = re.compile(r'^IMAGE="\$\{IMAGE:-[^"]*\}"$', re.MULTILINE)
 _MPS_LINE_RE = re.compile(r'^MPS_PER_GPU="\$\{MPS_PER_GPU:-[^"]*\}"$', re.MULTILINE)
+_LAST_JOB_TASK_RE = re.compile(
+    r'^LAST_JOB_TASK="\$\{LAST_JOB_TASK:-[^"]*\}"$', re.MULTILINE
+)
+_APR_RUN_ARGS_RE = re.compile(
+    r'^APR_RUN_ARGS="\$\{APR_RUN_ARGS:-[^"]*\}"$', re.MULTILINE
+)
+
+META_JSON = "fovus_meta.json"
 
 
 class FovusError(RuntimeError):
@@ -117,20 +125,49 @@ def render_job_config(
     return data
 
 
+def _validate_shell_safe(name: str, value: str) -> str:
+    if any(ch in value for ch in ('"', "$", "`", "\\", "\n", "\r")):
+        raise FovusError(f"{name} contains unsupported shell character(s): {value!r}")
+    return value
+
+
 def render_run_script(
     *,
     image: str = DEFAULT_IMAGE,
     mps_per_gpu: Union[str, int] = DEFAULT_MPS_PER_GPU,
+    last_job_task: Optional[str] = None,
+    apr_run_args: Optional[str] = None,
     template_path: Optional[Path] = None,
 ) -> str:
     """Render ``run.sh`` from the bundled (or custom) template."""
     mps_val = _validate_mps_per_gpu(mps_per_gpu)
+    image_val = _validate_shell_safe("image", str(image))
+    task_val = (
+        _validate_shell_safe("last_job_task", str(last_job_task))
+        if last_job_task
+        else ""
+    )
+    run_args_val = (
+        _validate_shell_safe("apr_run_args", str(apr_run_args).strip())
+        if apr_run_args
+        else ""
+    )
     src = Path(template_path) if template_path is not None else RUN_SCRIPT_TEMPLATE
     if not src.exists():
         raise FileNotFoundError(f"run.sh template not found: {src}")
     text = src.read_text()
-    text = _IMAGE_LINE_RE.sub(f'IMAGE="${{IMAGE:-{image}}}"', text, count=1)
-    text = _MPS_LINE_RE.sub(f'MPS_PER_GPU="${{MPS_PER_GPU:-{mps_val}}}"', text, count=1)
+    text = _IMAGE_LINE_RE.sub(
+        lambda _: f'IMAGE="${{IMAGE:-{image_val}}}"', text, count=1
+    )
+    text = _MPS_LINE_RE.sub(
+        lambda _: f'MPS_PER_GPU="${{MPS_PER_GPU:-{mps_val}}}"', text, count=1
+    )
+    text = _LAST_JOB_TASK_RE.sub(
+        lambda _: f'LAST_JOB_TASK="${{LAST_JOB_TASK:-{task_val}}}"', text, count=1
+    )
+    text = _APR_RUN_ARGS_RE.sub(
+        lambda _: f'APR_RUN_ARGS="${{APR_RUN_ARGS:-{run_args_val}}}"', text, count=1
+    )
     return text
 
 
@@ -351,6 +388,233 @@ def prepare_job(
     return out
 
 
+def read_job_id(job_root: Union[str, Path]) -> str:
+    """Read ``job_id`` from ``.fovus/job_data.json`` in a Fovus job directory."""
+    root = Path(job_root).expanduser().resolve()
+    candidates = [
+        root / "job" / ".fovus" / "job_data.json",
+        root / ".fovus" / "job_data.json",
+    ]
+    for path in candidates:
+        if path.is_file():
+            data = json.loads(path.read_text())
+            job_id = str(data.get("job_id") or "").strip()
+            if job_id:
+                return job_id
+            raise FovusError(f"{path} does not contain a non-empty 'job_id'")
+    raise FileNotFoundError(
+        f"no .fovus/job_data.json found under {root}; pass --last-job-id explicitly"
+    )
+
+
+def _read_meta(job_root: Path) -> dict:
+    meta_path = job_root / META_JSON
+    if meta_path.is_file():
+        return json.loads(meta_path.read_text())
+    return {}
+
+
+def extend_job(
+    prev_job_root: Union[str, Path],
+    out_dir: Union[str, Path],
+    *,
+    last_job_id: Optional[str] = None,
+    tasks: Optional[Sequence[str]] = None,
+    ns_attach: Optional[float] = None,
+    ns_pull: Optional[float] = None,
+    ns_release: Optional[float] = None,
+    ns: Optional[float] = None,
+    window: Optional[str] = None,
+    tag: Optional[str] = None,
+    spot: bool = True,
+    image: str = DEFAULT_IMAGE,
+    profile: str = DEFAULT_PROFILE,
+    walltime_hours: int = DEFAULT_WALLTIME_HOURS,
+    priority_ratio: str = DEFAULT_PRIORITY_RATIO,
+    mps_per_gpu: Union[str, int] = DEFAULT_MPS_PER_GPU,
+    checkpoint_ps: Optional[float] = None,
+    run_script: Optional[Union[str, Path]] = None,
+    force: bool = False,
+) -> Path:
+    """Stage a cloud-to-cloud Fovus continuation job using ``--last-job-id``.
+
+    The previous completed job's outputs are mounted by Fovus at
+    ``/fovus-last-job/<task>`` on the cloud node, so trajectories do not need
+    to be downloaded and re-uploaded locally.
+
+    Parameters
+    ----------
+    prev_job_root
+        Previous staged Fovus job directory (containing ``job/``) or its
+        ``job/`` subdirectory.
+    out_dir
+        Destination directory for the continuation job.
+    last_job_id
+        Explicit Fovus Job ID of the completed parent job. If omitted, read
+        from ``<prev_job_root>/job/.fovus/job_data.json``.
+    tasks
+        Optional subset of task folder names to extend (default: all tasks in
+        ``prev_job_root``).
+    ns_attach, ns_pull, ns_release
+        Updated per-phase production targets (ns) written into ``config.yml``.
+    ns
+        Total production target (ns) passed via ``apr run --ns`` to every
+        selected window (typically paired with ``window``).
+    window
+        Optional window filter (e.g. ``"p010,p011"`` or ``"p01?"``) passed via
+        ``apr run --window``. Automatically sets ``remd: false`` while keeping
+        ``shared_topology: true`` so selected windows resume from the REMD
+        checkpoints.
+    tag
+        Optional tag filter passed via ``apr run --tag``.
+    """
+    if all(v is None for v in (ns_attach, ns_pull, ns_release, ns)):
+        raise FovusError(
+            "extend requires at least one target length: --ns-attach, "
+            "--ns-pull, --ns-release, or --ns"
+        )
+    for opt_name, opt_val in (
+        ("ns_attach", ns_attach),
+        ("ns_pull", ns_pull),
+        ("ns_release", ns_release),
+        ("ns", ns),
+        ("checkpoint_ps", checkpoint_ps),
+    ):
+        if opt_val is not None and (
+            isinstance(opt_val, bool)
+            or not isinstance(opt_val, (int, float))
+            or opt_val <= 0
+        ):
+            raise FovusError(f"{opt_name} must be a positive number (got {opt_val!r})")
+
+    prev_root = Path(prev_job_root).expanduser().resolve()
+    prev_job_dir = prev_root / "job" if (prev_root / "job").is_dir() else prev_root
+    if not prev_job_dir.is_dir():
+        raise FileNotFoundError(f"previous Fovus job directory not found: {prev_root}")
+
+    parent_id = str(last_job_id).strip() if last_job_id else read_job_id(prev_root)
+    if not parent_id:
+        raise FovusError("last_job_id must be non-empty")
+
+    available = {
+        d.name: d
+        for d in sorted(prev_job_dir.iterdir())
+        if d.is_dir() and (d / "config.yml").is_file()
+    }
+    if not available:
+        raise FovusError(f"no task folders with config.yml found under {prev_job_dir}")
+
+    if tasks:
+        missing = [t for t in tasks if t not in available]
+        if missing:
+            raise FovusError(
+                f"unknown task(s) {missing}; available in {prev_job_dir}: "
+                f"{sorted(available)}"
+            )
+        selected_names = list(dict.fromkeys(tasks))
+    else:
+        selected_names = list(available)
+
+    job_cfg = render_job_config(
+        spot=spot,
+        image=image,
+        profile=profile,
+        walltime_hours=walltime_hours,
+        priority_ratio=priority_ratio,
+    )
+
+    run_args_parts: List[str] = []
+    if tag:
+        run_args_parts.extend(["--tag", str(tag)])
+    if window:
+        run_args_parts.extend(["--window", str(window)])
+    if ns is not None:
+        run_args_parts.extend(["--ns", f"{float(ns):g}"])
+    apr_run_args = " ".join(run_args_parts)
+
+    specs: List[Tuple[str, Config, str]] = []
+    for task_name in selected_names:
+        cfg_path = available[task_name] / "config.yml"
+        cfg = Config.from_yaml(cfg_path)
+        if ns_attach is not None:
+            cfg.ns_attach = float(ns_attach)
+        if ns_pull is not None:
+            cfg.ns_pull = float(ns_pull)
+        if ns_release is not None:
+            cfg.ns_release = float(ns_release)
+        if checkpoint_ps is not None:
+            cfg.checkpoint_ps = float(checkpoint_ps)
+        if window:
+            if cfg.remd:
+                logger.info(
+                    f"[{task_name}] --window specified: setting remd=false "
+                    "(keeping shared_topology=true to resume from REMD checkpoints)"
+                )
+            cfg.shared_topology = True
+            cfg.remd = False
+        cfg.validate()
+        for field in INPUT_FIELDS:
+            raw = getattr(cfg, field)
+            if raw:
+                resolved = cfg.input_path(raw)
+                if not resolved.exists():
+                    raise FileNotFoundError(
+                        f"[{task_name}] input file for '{field}' not found: "
+                        f"{resolved} (from {raw!r})"
+                    )
+        script_text = render_run_script(
+            image=image,
+            mps_per_gpu=mps_per_gpu,
+            last_job_task=task_name,
+            apr_run_args=apr_run_args,
+            template_path=Path(run_script) if run_script is not None else None,
+        )
+        specs.append((task_name, cfg, script_text))
+
+    out = Path(out_dir).expanduser().resolve()
+    cfg_out = out / "fovus_config.json"
+    job_dir = out / "job"
+
+    if (
+        cfg_out.exists() or (job_dir.exists() and any(job_dir.iterdir()))
+    ) and not force:
+        raise FileExistsError(
+            f"Fovus job directory already populated: {out} (pass --force to overwrite)"
+        )
+
+    out.mkdir(parents=True, exist_ok=True)
+    if job_dir.exists() and force:
+        shutil.rmtree(job_dir)
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    cfg_out.write_text(json.dumps(job_cfg, indent=2) + "\n")
+    (out / META_JSON).write_text(
+        json.dumps({"last_job_id": parent_id}, indent=2) + "\n"
+    )
+
+    for task_name, cfg, script_text in specs:
+        task_dir = job_dir / task_name
+        task_dir.mkdir(parents=True, exist_ok=True)
+        portable = _copy_inputs_and_rewrite(cfg, task_dir)
+        (task_dir / "config.yml").write_text(yaml.safe_dump(portable, sort_keys=False))
+        run_path = task_dir / "run.sh"
+        run_path.write_text(script_text)
+        run_path.chmod(
+            run_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        )
+        logger.info(
+            f"staged continuation task [{task_name}] ← job {parent_id} "
+            f"(remd={cfg.remd}, ns={cfg.ns_attach}/{cfg.ns_pull}/{cfg.ns_release}"
+            f"{', args=' + repr(apr_run_args) if apr_run_args else ''})"
+        )
+
+    logger.info(
+        f"staged {len(specs)} continuation task(s) in {out} "
+        f"(last_job_id={parent_id}, {'spot' if spot else 'on-demand'})"
+    )
+    return out
+
+
 def _find_fovus_v2() -> str:
     """Locate the ``fovus`` CLI and verify it supports v2 ``job`` subcommands."""
     exe = shutil.which("fovus")
@@ -390,20 +654,33 @@ def submit_job(
     job_root: Union[str, Path],
     job_name: str,
     *,
+    last_job_id: Optional[str] = None,
     dry_run: bool = False,
     override: bool = False,
     silence: bool = False,
     extra_args: Optional[Iterable[str]] = None,
 ) -> subprocess.CompletedProcess:
-    """Submit a staged Fovus job directory via ``fovus job create``."""
+    """Submit a staged Fovus job directory via ``fovus job create``.
+
+    If ``last_job_id`` is omitted and ``<job_root>/fovus_meta.json`` records a
+    ``last_job_id`` (written by :func:`extend_job`), it is automatically passed
+    as ``--last-job-id``.
+    """
     cfg_path, job_dir = _resolve_job_dir(job_root)
     if not job_name or not job_name.strip():
         raise FovusError("job_name must be non-empty")
+    parent_id = (
+        str(last_job_id).strip()
+        if last_job_id
+        else _read_meta(cfg_path.parent).get("last_job_id")
+    )
     exe = _find_fovus_v2()
     cmd = [exe]
     if silence:
         cmd.append("--silence")
     cmd.extend(["job", "create", str(cfg_path), str(job_dir), "--job-name", job_name])
+    if parent_id:
+        cmd.extend(["--last-job-id", str(parent_id)])
     if dry_run:
         cmd.append("--dry-run")
     if override:

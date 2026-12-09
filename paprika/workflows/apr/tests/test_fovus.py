@@ -17,9 +17,12 @@ from paprika.workflows.apr.fovus import (
     DEFAULT_IMAGE,
     DEFAULT_PROFILE,
     LIGHT_DOWNLOAD_PATTERNS,
+    META_JSON,
     FovusError,
     download_job,
+    extend_job,
     prepare_job,
+    read_job_id,
     render_job_config,
     render_run_script,
     submit_job,
@@ -308,3 +311,87 @@ def test_cli_fovus_prep_and_submit(tmp_path):
         in (out / "job" / "b_chp" / "run.sh").read_text()
     )
     assert Config.from_yaml(out / "job" / "b_chp" / "config.yml").engine == "openmm"
+
+
+def test_extend_job_phase_and_window_continuation(tmp_path):
+    p1 = _make_project(tmp_path, "b_chl")
+    p2 = _make_project(tmp_path, "b_chl_tail")
+    prev = prepare_job([p1, p2], tmp_path / "prev_job")
+    (prev / "job" / ".fovus").mkdir()
+    (prev / "job" / ".fovus" / "job_data.json").write_text(
+        json.dumps({"job_id": "1796854600862-parent"})
+    )
+    assert read_job_id(prev) == "1796854600862-parent"
+
+    # 1. Whole-phase REMD extension (ns_pull 5 -> 10)
+    ext_phase = extend_job(prev, tmp_path / "ext_phase", ns_pull=10.0)
+    meta = json.loads((ext_phase / META_JSON).read_text())
+    assert meta == {"last_job_id": "1796854600862-parent"}
+    for name in ("b_chl", "b_chl_tail"):
+        tdir = ext_phase / "job" / name
+        cfg = Config.from_yaml(tdir / "config.yml")
+        assert cfg.remd is True
+        assert cfg.ns_pull == 10.0
+        script = (tdir / "run.sh").read_text()
+        assert f'LAST_JOB_TASK="${{LAST_JOB_TASK:-{name}}}"' in script
+        assert 'APR_RUN_ARGS="${APR_RUN_ARGS:-}"' in script
+        res = subprocess.run(
+            ["bash", "-n", str(tdir / "run.sh")], capture_output=True, text=True
+        )
+        assert res.returncode == 0, res.stderr
+
+    # submit_job auto-picks last_job_id from fovus_meta.json
+    def fake_run(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="Usage: fovus job", stderr="")
+
+    with (
+        mock.patch("shutil.which", return_value="/usr/bin/fovus"),
+        mock.patch("subprocess.run", side_effect=fake_run) as m_run,
+    ):
+        submit_job(ext_phase, "b-chl-10ns", silence=True)
+        create_cmd = m_run.call_args_list[1].args[0]
+        assert "--last-job-id" in create_cmd
+        idx = create_cmd.index("--last-job-id")
+        assert create_cmd[idx + 1] == "1796854600862-parent"
+
+    # 2. Targeted window extension via CLI (auto-switches remd=false, keeps shared_topology)
+    ext_win = tmp_path / "ext_win"
+    rc = cli_main(
+        [
+            "fovus",
+            "extend",
+            str(prev),
+            "-o",
+            str(ext_win),
+            "--tasks",
+            "b_chl",
+            "--window",
+            "p010,p011",
+            "--ns",
+            "10",
+            "--tag",
+            "ud",
+        ]
+    )
+    assert rc == 0
+    assert sorted(d.name for d in (ext_win / "job").iterdir()) == ["b_chl"]
+    cfg_w = Config.from_yaml(ext_win / "job" / "b_chl" / "config.yml")
+    assert cfg_w.remd is False
+    assert cfg_w.shared_topology is True
+    script_w = (ext_win / "job" / "b_chl" / "run.sh").read_text()
+    assert (
+        'APR_RUN_ARGS="${APR_RUN_ARGS:---tag ud --window p010,p011 --ns 10}"'
+        in script_w
+    )
+    res = subprocess.run(
+        ["bash", "-n", str(ext_win / "job" / "b_chl" / "run.sh")],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+    # 3. Validation errors
+    with pytest.raises(FovusError, match="at least one target length"):
+        extend_job(prev, tmp_path / "ext_err1")
+    with pytest.raises(FovusError, match="unknown task"):
+        extend_job(prev, tmp_path / "ext_err2", tasks=["nope"], ns_pull=10.0)

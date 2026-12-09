@@ -284,6 +284,12 @@ def main(argv=None):
     p_fsub.add_argument("job_dir", help="staged Fovus directory (from `fovus prep`)")
     p_fsub.add_argument("--job-name", required=True, help="Fovus job name")
     p_fsub.add_argument(
+        "--last-job-id",
+        default=None,
+        help="parent Fovus job ID (mounts its outputs at /fovus-last-job/; "
+        "auto-read from fovus_meta.json when staged via `fovus extend`)",
+    )
+    p_fsub.add_argument(
         "--dry-run",
         action="store_true",
         help="validate and preview without creating or uploading the job",
@@ -299,6 +305,82 @@ def main(argv=None):
         action="store_true",
         help="pass --silence to `fovus` to skip interactive prompts",
     )
+
+    p_fext = fov_sub.add_parser(
+        "extend",
+        help="stage a cloud-to-cloud continuation job via Fovus --last-job-id",
+    )
+    p_fext.add_argument(
+        "prev_job_dir",
+        help="previous staged Fovus directory (containing job/.fovus/job_data.json)",
+    )
+    p_fext.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="destination directory for the continuation Fovus job",
+    )
+    p_fext.add_argument(
+        "--last-job-id",
+        default=None,
+        help="explicit completed parent Fovus job ID (default: read from "
+        "prev_job_dir/job/.fovus/job_data.json)",
+    )
+    p_fext.add_argument(
+        "--tasks",
+        default=None,
+        help="comma list of task names to extend (default: all tasks)",
+    )
+    p_fext.add_argument("--ns-attach", type=float, default=None)
+    p_fext.add_argument("--ns-pull", type=float, default=None)
+    p_fext.add_argument("--ns-release", type=float, default=None)
+    p_fext.add_argument(
+        "--ns",
+        type=float,
+        default=None,
+        help="total production target (ns) passed via `apr run --ns`",
+    )
+    p_fext.add_argument(
+        "--window",
+        default=None,
+        help="window filter (e.g. 'p010,p011' or 'p01?'); automatically sets "
+        "remd: false while keeping shared_topology: true",
+    )
+    p_fext.add_argument(
+        "--tag",
+        default=None,
+        help="optional tag filter passed to `apr run --tag`",
+    )
+    ext_cap = p_fext.add_mutually_exclusive_group()
+    ext_cap.add_argument(
+        "--spot",
+        dest="spot",
+        action="store_true",
+        default=True,
+        help="use spot/preemptible resumable config (default)",
+    )
+    ext_cap.add_argument(
+        "--on-demand",
+        dest="spot",
+        action="store_false",
+        help="use on-demand (non-preemptible) config",
+    )
+    p_fext.add_argument("--image", default=DEFAULT_IMAGE)
+    p_fext.add_argument("--profile", default=DEFAULT_PROFILE)
+    p_fext.add_argument("--walltime", type=int, default=DEFAULT_WALLTIME_HOURS)
+    p_fext.add_argument("--priority-ratio", default=DEFAULT_PRIORITY_RATIO)
+    p_fext.add_argument("--mps-per-gpu", default=DEFAULT_MPS_PER_GPU)
+    p_fext.add_argument("--checkpoint-ps", type=float, default=None)
+    p_fext.add_argument("--run-script", default=None)
+    p_fext.add_argument("--force", action="store_true")
+    p_fext.add_argument(
+        "--submit",
+        action="store_true",
+        help="submit immediately with `fovus job create --last-job-id ...`",
+    )
+    p_fext.add_argument("--job-name", default=None)
+    p_fext.add_argument("--dry-run", action="store_true")
+    p_fext.add_argument("-y", "--yes", action="store_true")
 
     p_fdl = fov_sub.add_parser(
         "download",
@@ -377,7 +459,7 @@ def _cmd_config(args) -> None:
 
 
 def _cmd_fovus(args) -> None:
-    from .fovus import download_job, prepare_job, submit_job
+    from .fovus import download_job, extend_job, prepare_job, submit_job
 
     if args.fovus_cmd == "prep":
         engine = None if args.engine == "keep" else args.engine
@@ -406,10 +488,48 @@ def _cmd_fovus(args) -> None:
                 f"  python -m paprika.workflows.apr.cli fovus submit {out} "
                 f"--job-name {out.name}"
             )
+    elif args.fovus_cmd == "extend":
+        task_list = (
+            [t.strip() for t in args.tasks.split(",") if t.strip()]
+            if args.tasks
+            else None
+        )
+        out = extend_job(
+            args.prev_job_dir,
+            args.output,
+            last_job_id=args.last_job_id,
+            tasks=task_list,
+            ns_attach=args.ns_attach,
+            ns_pull=args.ns_pull,
+            ns_release=args.ns_release,
+            ns=args.ns,
+            window=args.window,
+            tag=args.tag,
+            spot=args.spot,
+            image=args.image,
+            profile=args.profile,
+            walltime_hours=args.walltime,
+            priority_ratio=args.priority_ratio,
+            mps_per_gpu=args.mps_per_gpu,
+            checkpoint_ps=args.checkpoint_ps,
+            run_script=args.run_script,
+            force=args.force,
+        )
+        if args.submit:
+            job_name = args.job_name or out.name
+            submit_job(out, job_name, dry_run=args.dry_run, silence=args.yes)
+        else:
+            print(
+                f"staged Fovus continuation job in {out}\n"
+                f"submit with:\n"
+                f"  python -m paprika.workflows.apr.cli fovus submit {out} "
+                f"--job-name {out.name}"
+            )
     elif args.fovus_cmd == "submit":
         submit_job(
             args.job_dir,
             args.job_name,
+            last_job_id=args.last_job_id,
             dry_run=args.dry_run,
             override=args.override,
             silence=args.yes,
