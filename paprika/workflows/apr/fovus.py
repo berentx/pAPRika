@@ -57,6 +57,7 @@ INPUT_FIELDS = (
 
 LIGHT_DOWNLOAD_PATTERNS = (
     "*/analysis*",
+    "*/fovus-std.out",
     "*/*/breakdown.json",
     "*/*/*.png",
     "*/*/windows/remd/remd_summary.json",

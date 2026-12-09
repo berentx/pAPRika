@@ -1,0 +1,33 @@
+Authenticating...
+[
+  {
+    "runId": "0000001",
+    "computeNodeDnsList": [
+      "ec2-100-55-160-32.compute-1.amazonaws.com"
+    ],
+    "isSearchOutputKeywordsEnabled": false,
+    "maxUsedCpuMemory": "36.1GiB / 181.3GiB",
+    "maxUsedGpuMemory": "24.7GiB / 63.7GiB",
+    "maxUsedStorage": "2.6GiB / 52.0GiB",
+    "runPathPrefix": "/fovus-storage/jobs/1796854600862-sjoberentx/b-chl-tail/",
+    "runtime": 2061,
+    "status": "Completed",
+    "taskName": "b-chl-tail",
+    "walltimeMinutes": 4320
+  },
+  {
+    "runId": "0000002",
+    "computeNodeDnsList": [
+      "ec2-52-23-246-168.compute-1.amazonaws.com"
+    ],
+    "isSearchOutputKeywordsEnabled": false,
+    "maxUsedCpuMemory": "32.8GiB / 181.3GiB",
+    "maxUsedGpuMemory": "16.6GiB / 63.7GiB",
+    "maxUsedStorage": "2.3GiB / 52.0GiB",
+    "runPathPrefix": "/fovus-storage/jobs/1796854600862-sjoberentx/b-chl/",
+    "runtime": 2000,
+    "status": "Completed",
+    "taskName": "b-chl",
+    "walltimeMinutes": 4320
+  }
+]

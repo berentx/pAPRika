@@ -1,0 +1,30 @@
+Job ID:                       1796854600862-sjoberentx
+Job name:                     b-chl-async-remd-spot
+Status:                       Completed
+Created:                      2026-12-09 22:16:42 UTC
+Duration:                     0.785 hours
+Tasks:                        2
+Computing device:             CPU + GPU
+Min. vCPUs:                   4
+Max. vCPUs:                   96
+Min. memory size:             16 GiB
+Min. GPUs:                    1
+Max. GPUs:                    4
+Min. GPU memory size:         16 GiB
+Storage size:                 50 GiB
+Walltime:                     72 hours
+Benchmarking profile:         Beren APR REMD GPU
+Time-to-cost priority ratio:  0.5/0.5
+Allow preemptible resources:  true
+Resumable workload:           true
+Memory checkpointing:         false
+Allow hybrid strategy:        true
+Allow multi-region scaling:   true
+Environment:                  Containerized
+Container:                    Docker
+Container version:            20.10.18
+Image path:                   sunhwan/beren-paprika-remd:latest
+vCPU usage:                   61.467 vCPU hours
+GPU usage:                    2.562 GPU hours
+Cost:                         1.988 credits
+Saved by preemptible:         15.083 credits
