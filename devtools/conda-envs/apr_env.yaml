@@ -1,0 +1,24 @@
+name: paprika
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - openmm=8.4
+  - cuda-version=12
+  - ambertools
+  - rdkit
+  - openff-toolkit-base
+  - openff-units
+  - parmed
+  - mdtraj
+  - pymbar >=4
+  - pyyaml
+  - numpy
+  - scipy
+  - matplotlib
+  - pandas
+  - networkx
+  - tqdm
+  - pytest
+  - pytest-cov

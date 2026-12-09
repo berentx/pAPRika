@@ -1,0 +1,27 @@
+{
+  "environment": {
+    "containerized": {
+      "container": "Docker",
+      "version": "20.10.18",
+      "imagePath": "sunhwan/beren-paprika-remd:latest"
+    }
+  },
+  "constraints": {
+    "jobConstraints": {
+      "benchmarkingProfileName": "Beren APR REMD GPU",
+      "isHybridStrategyAllowed": true,
+      "isMultiRegionScalingAllowed": true,
+      "allowPreemptible": true,
+      "isResumableWorkload": true
+    },
+    "taskConstraints": {
+      "walltimeHours": 72
+    }
+  },
+  "objective": {
+    "timeToCostPriorityRatio": "0.5/0.5"
+  },
+  "workload": {
+    "runCommand": "./run.sh"
+  }
+}

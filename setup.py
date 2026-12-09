@@ -33,7 +33,13 @@ setup(
     # Extend/modify the list to include/exclude other items as need be
     package_data={
         "paprika": ["data/*.dat"],
-        "paprika.workflows.apr": ["data/*.yml", "data/*/*.mol2", "data/*/*.frcmod"],
+        "paprika.workflows.apr": [
+            "data/*.yml",
+            "data/*/*.mol2",
+            "data/*/*.frcmod",
+            "data/fovus/*.json",
+            "data/fovus/*.sh",
+        ],
     },
     include_package_data=True,
     install_requires=["numpy"]

@@ -1,0 +1,29 @@
+# Local simulation runs and build artifacts (test_runs/ can be tens of GB)
+test_runs/
+windows/
+local/
+test/
+dist/
+build/
+*.egg-info/
+
+# Docs and notebooks
+docs/
+*.ipynb
+.ipynb_checkpoints/
+
+# Caches and temporary files
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+coverage.xml
+htmlcov/
+.claude/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+*ANTECHAMBER*
+*ATOMTYPE*

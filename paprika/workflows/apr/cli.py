@@ -11,6 +11,14 @@ from pathlib import Path
 
 from .config import TAGS, Config, ConfigError, load_config
 from .dispatch import JobsFailed
+from .fovus import (
+    DEFAULT_IMAGE,
+    DEFAULT_MPS_PER_GPU,
+    DEFAULT_PRIORITY_RATIO,
+    DEFAULT_PROFILE,
+    DEFAULT_WALLTIME_HOURS,
+    FovusError,
+)
 
 logger = logging.getLogger("apr")
 
@@ -161,13 +169,163 @@ def main(argv=None):
         "--force", action="store_true", help="overwrite an existing output file"
     )
 
+    p_fov = sub.add_parser(
+        "fovus",
+        help="stage, submit, or download Fovus cloud AsyncRE jobs",
+    )
+    fov_sub = p_fov.add_subparsers(dest="fovus_cmd", required=True)
+
+    p_fprep = fov_sub.add_parser(
+        "prep",
+        help="stage one or more APR project directories into a Fovus job",
+    )
+    p_fprep.add_argument(
+        "sources",
+        nargs="+",
+        help="APR project directories (with config.yml) or config.yml paths",
+    )
+    p_fprep.add_argument(
+        "-o",
+        "--output",
+        required=True,
+        help="destination Fovus job directory (writes fovus_config.json + job/)",
+    )
+    cap_grp = p_fprep.add_mutually_exclusive_group()
+    cap_grp.add_argument(
+        "--spot",
+        dest="spot",
+        action="store_true",
+        default=True,
+        help="use spot/preemptible resumable config (default)",
+    )
+    cap_grp.add_argument(
+        "--on-demand",
+        dest="spot",
+        action="store_false",
+        help="use on-demand (non-preemptible) config",
+    )
+    p_fprep.add_argument(
+        "--image",
+        default=DEFAULT_IMAGE,
+        help=f"Docker image path (default: {DEFAULT_IMAGE})",
+    )
+    p_fprep.add_argument(
+        "--profile",
+        default=DEFAULT_PROFILE,
+        help=f"Fovus benchmarking profile (default: {DEFAULT_PROFILE!r})",
+    )
+    p_fprep.add_argument(
+        "--walltime",
+        type=int,
+        default=DEFAULT_WALLTIME_HOURS,
+        help=f"per-task walltimeHours (default: {DEFAULT_WALLTIME_HOURS})",
+    )
+    p_fprep.add_argument(
+        "--priority-ratio",
+        default=DEFAULT_PRIORITY_RATIO,
+        help=f"timeToCostPriorityRatio (default: {DEFAULT_PRIORITY_RATIO})",
+    )
+    p_fprep.add_argument(
+        "--mps-per-gpu",
+        default=DEFAULT_MPS_PER_GPU,
+        help="MPS workers per GPU: 'auto' (default) or positive integer",
+    )
+    p_fprep.add_argument(
+        "--engine",
+        default="cupotential",
+        help="engine written to staged config.yml ('cupotential', 'openmm', or "
+        "'keep' to preserve each task's setting; default: cupotential)",
+    )
+    p_fprep.add_argument(
+        "--checkpoint-ps",
+        type=float,
+        default=None,
+        help="override checkpoint_ps in every staged config.yml",
+    )
+    p_fprep.add_argument(
+        "--run-script",
+        default=None,
+        help="custom run.sh template path overriding the bundled template",
+    )
+    p_fprep.add_argument(
+        "--include-state",
+        action="store_true",
+        help="copy existing local parametrization/simulation state to resume on Fovus",
+    )
+    p_fprep.add_argument(
+        "--force", action="store_true", help="overwrite an existing job directory"
+    )
+    p_fprep.add_argument(
+        "--submit",
+        action="store_true",
+        help="submit immediately with `fovus job create` after staging",
+    )
+    p_fprep.add_argument(
+        "--job-name",
+        default=None,
+        help="Fovus job name (used with --submit; defaults to output dir name)",
+    )
+    p_fprep.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="pass --dry-run to `fovus job create` (used with --submit)",
+    )
+    p_fprep.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="pass --silence to `fovus` to skip interactive prompts (with --submit)",
+    )
+
+    p_fsub = fov_sub.add_parser(
+        "submit",
+        help="submit an already-staged Fovus job directory",
+    )
+    p_fsub.add_argument("job_dir", help="staged Fovus directory (from `fovus prep`)")
+    p_fsub.add_argument("--job-name", required=True, help="Fovus job name")
+    p_fsub.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate and preview without creating or uploading the job",
+    )
+    p_fsub.add_argument(
+        "--override",
+        action="store_true",
+        help="overwrite an existing .fovus folder without prompting",
+    )
+    p_fsub.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="pass --silence to `fovus` to skip interactive prompts",
+    )
+
+    p_fdl = fov_sub.add_parser(
+        "download",
+        help="download outputs for a Fovus job",
+    )
+    p_fdl.add_argument("job_dir", help="staged Fovus directory (or its job/ subdir)")
+    p_fdl.add_argument(
+        "--light",
+        action="store_true",
+        help="download only analysis outputs, plots, REMD summaries, configs, and logs "
+        "(skip .dcd trajectories)",
+    )
+    p_fdl.add_argument("--job-id", default=None, help="explicit Fovus job ID")
+
     args = parser.parse_args(argv)
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
 
     try:
         _dispatch_command(args)
-    except (ConfigError, JobsFailed, FileExistsError, FileNotFoundError) as e:
+    except (
+        ConfigError,
+        FovusError,
+        JobsFailed,
+        FileExistsError,
+        FileNotFoundError,
+    ) as e:
         logger.error(str(e))
         return 1
     except Exception as e:  # keep the traceback, but exit non-zero
@@ -218,9 +376,54 @@ def _cmd_config(args) -> None:
     print(f"wrote {out}")
 
 
+def _cmd_fovus(args) -> None:
+    from .fovus import download_job, prepare_job, submit_job
+
+    if args.fovus_cmd == "prep":
+        engine = None if args.engine == "keep" else args.engine
+        out = prepare_job(
+            args.sources,
+            args.output,
+            spot=args.spot,
+            image=args.image,
+            profile=args.profile,
+            walltime_hours=args.walltime,
+            priority_ratio=args.priority_ratio,
+            mps_per_gpu=args.mps_per_gpu,
+            engine=engine,
+            checkpoint_ps=args.checkpoint_ps,
+            run_script=args.run_script,
+            include_state=args.include_state,
+            force=args.force,
+        )
+        if args.submit:
+            job_name = args.job_name or out.name
+            submit_job(out, job_name, dry_run=args.dry_run, silence=args.yes)
+        else:
+            print(
+                f"staged Fovus job in {out}\n"
+                f"submit with:\n"
+                f"  python -m paprika.workflows.apr.cli fovus submit {out} "
+                f"--job-name {out.name}"
+            )
+    elif args.fovus_cmd == "submit":
+        submit_job(
+            args.job_dir,
+            args.job_name,
+            dry_run=args.dry_run,
+            override=args.override,
+            silence=args.yes,
+        )
+    elif args.fovus_cmd == "download":
+        download_job(args.job_dir, light=args.light, job_id=args.job_id)
+
+
 def _dispatch_command(args) -> None:
     if args.cmd == "config":
         _cmd_config(args)
+        return
+    if args.cmd == "fovus":
+        _cmd_fovus(args)
         return
     cfg = load_config(Path(args.config))
 
