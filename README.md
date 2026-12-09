@@ -837,3 +837,68 @@ print(f"The binding affinity for butane and cucurbit[6]uril = {binding_affinity.
 There is a large uncertainty associated with this calculation because we only simulated for a very short amount of time in each window and we used a large amount of spacing between each window in the pull phase, but the uncertainty will go down with more time.
 
 The experimental value is **−RTln(280∗10^3M)** = -7.44 kcal/mol.
+
+# APR Workflow CLI & Fovus Cloud Execution
+
+The config-driven OpenMM / cuPotential APR workflow (`paprika.workflows.apr`) supports explicit-solvent AsyncRE (`remd: true`), REST2 guest solute tempering (`rest2: true`), host conformational restraints, and automated Fovus cloud execution.
+
+## Local Usage
+
+```bash
+# 1. Generate config.yml (auto-detects host/guest anchors and force field route)
+python -m paprika.workflows.apr.cli config --host host.sdf --guest guest.sdf --complex complex.pdb
+
+# 2. Build, solvate, equilibrate, and create per-window OpenMM systems
+python -m paprika.workflows.apr.cli init --gpu 0,1
+
+# 3. Run production (resumes automatically from production.chk)
+python -m paprika.workflows.apr.cli run --gpu 0,1
+
+# 4. Compute per-tag ΔG and orientation-averaged binding free energy
+python -m paprika.workflows.apr.cli analysis
+```
+
+## Fovus Cloud Workflow (`fovus`)
+
+Requires the Fovus v2 CLI (`fovus >= 2.0`, e.g. in the `paprika` conda environment). Jobs run inside `sunhwan/beren-paprika-remd:latest` (built from `Dockerfile` with `nv-openmm-plugin` + `cuda-compat-13-4`) using the `Beren APR REMD GPU` benchmarking profile and in-container NVIDIA MPS (`MPS_PER_GPU=auto`).
+
+### Stage and submit (spot/preemptible by default)
+
+```bash
+# Stage one or more APR project directories (each containing config.yml) into a Fovus job
+python -m paprika.workflows.apr.cli fovus prep comp1/ comp2/ -o fovus_job/
+
+# Submit (use -y to skip interactive spot confirmation prompts; --dry-run to preview)
+python -m paprika.workflows.apr.cli fovus submit fovus_job/ --job-name my-batch -y
+
+# Or stage and submit in one step (pass --on-demand for non-preemptible instances)
+python -m paprika.workflows.apr.cli fovus prep comp1/ comp2/ -o fovus_job/ \
+  --checkpoint-ps 500 --submit --job-name my-batch -y
+```
+
+### Download results
+
+```bash
+# Light download: analysis summaries, breakdown.json, plots, REMD summaries, logs, and fovus-std.out (~0.5–1 MB, skips .dcd)
+python -m paprika.workflows.apr.cli fovus download fovus_job/ --light
+
+# Full download (includes .dcd trajectories and checkpoints for local extension)
+python -m paprika.workflows.apr.cli fovus download fovus_job/
+```
+
+### Cloud-to-cloud extension (`fovus extend`)
+
+Extend a completed Fovus job directly in the cloud using `--last-job-id` (auto-read from `fovus_job/job/.fovus/job_data.json`), restoring prior checkpoints from `/fovus-last-job/<task>` without downloading and re-uploading trajectories:
+
+```bash
+# Extend an entire phase with AsyncRE still enabled (e.g. pull 5 ns → 10 ns)
+python -m paprika.workflows.apr.cli fovus extend fovus_job/ -o fovus_job_10ns/ \
+  --ns-pull 10 --submit --job-name my-batch-10ns -y
+
+# Extend only selected windows (automatically sets remd: false while keeping shared_topology: true)
+python -m paprika.workflows.apr.cli fovus extend fovus_job/ -o fovus_job_win/ \
+  --tasks comp1 --window 'p010,p011,p012' --ns 10 --submit --job-name comp1-p010-p012 -y
+```
+
+See [docs/benchmarks/fovus_chl_async_remd/README.md](docs/benchmarks/fovus_chl_async_remd/README.md) for the Fovus spot benchmark results (β-CD + cholesterol: ~24,000 ns/day REMD across 2× RTX PRO 4500 Blackwell, ~33 min compute per orientation, ~1 credit/orientation).
+

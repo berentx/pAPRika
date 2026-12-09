@@ -70,3 +70,18 @@ python -m paprika.workflows.apr.cli fovus submit \
   test_runs/fovus_chl_bench/fovus_job \
   --job-name b-chl-async-remd-spot -y
 ```
+
+Extend cloud-to-cloud via `--last-job-id` (within Fovus's 7-day retention window):
+```bash
+# Extend full pull phase to 10 ns (REMD on)
+python -m paprika.workflows.apr.cli fovus extend \
+  test_runs/fovus_chl_bench/fovus_job \
+  -o test_runs/fovus_chl_bench/fovus_job_10ns \
+  --ns-pull 10 --submit --job-name b-chl-10ns -y
+
+# Or extend only selected windows (auto-switches remd: false, keeps shared_topology: true)
+python -m paprika.workflows.apr.cli fovus extend \
+  test_runs/fovus_chl_bench/fovus_job \
+  -o test_runs/fovus_chl_bench/fovus_job_win \
+  --tasks b-chl --window 'p010,p011,p012' --ns 10 --submit --job-name b-chl-p010-p012 -y
+```
