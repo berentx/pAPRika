@@ -286,6 +286,46 @@ def setup_guest_wall_restraints(
     return [r]
 
 
+def setup_cosolute_wall_restraints(
+    structure, host_mask, cosolute_mask, windows, r_wall, k_wall
+):
+    """Constant (λ-independent) upper-walls (host_COM ↔ cosolute_COM) distance
+    restraint applied across ALL phases (attach, pull, release).
+
+    Keeps a pre-bound co-solute (e.g. cholesterol inside CD1 in a 2:1 APR)
+    from migrating out of the host cavity while the 2nd guest is pulled away.
+    Because k_wall and r_wall are constant across every window, ∂U/∂λ = 0; as
+    long as r_wall exceeds bound fluctuations in both H2G and HG + H, the wall
+    contributes zero bias to either endpoint.
+    """
+    r = restraints.DAT_restraint()
+    r.mask1, r.mask2 = host_mask, cosolute_mask
+    r.topology = structure
+    r.auto_apr = False
+    r.continuous_apr = True
+    r.amber_index = False
+
+    if windows[0]:
+        r.attach["target"] = r_wall
+        r.attach["fraction_list"] = [1.0] * int(windows[0])
+        r.attach["fc_final"] = k_wall
+    if windows[1]:
+        r.pull["target_initial"] = r_wall
+        r.pull["target_final"] = r_wall
+        r.pull["num_windows"] = int(windows[1])
+        r.pull["fc"] = k_wall
+    if windows[2]:
+        r.release["target"] = r_wall
+        r.release["fraction_list"] = [1.0] * int(windows[2])
+        r.release["fc_final"] = k_wall
+
+    # upper_walls: U(r) = step(r - r_wall) * k_wall * (r - r_wall)^2
+    r.custom_restraint_values["r2"] = 0.0
+
+    r.initialize()
+    return [r]
+
+
 def setup_guest_restraints(
     structure,
     D1,
@@ -393,17 +433,20 @@ def setup_guest_restraints(
 
 
 def measure_angle(structure, mask1, mask2, mask3) -> float:
-    """Angle (degrees) between the single atoms selected by three AMBER
-    masks in `structure`."""
+    """Angle (degrees) between the single atoms or geometric centroids
+    selected by three AMBER masks in `structure`."""
     from parmed.amber.mask import AmberMask
 
     xyz = []
     for m in (mask1, mask2, mask3):
         idx = list(AmberMask(structure, m).Selected())
-        if len(idx) != 1:
-            raise RuntimeError(f"mask {m!r} matched {len(idx)} atoms (need 1)")
-        a = structure.atoms[idx[0]]
-        xyz.append(np.array([a.xx, a.xy, a.xz], dtype=float))
+        if len(idx) < 1:
+            raise RuntimeError(f"mask {m!r} matched 0 atoms (need >= 1)")
+        pts = np.array(
+            [[structure.atoms[i].xx, structure.atoms[i].xy, structure.atoms[i].xz] for i in idx],
+            dtype=float,
+        )
+        xyz.append(pts.mean(0))
     u, v = xyz[0] - xyz[1], xyz[2] - xyz[1]
     c = np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v))
     return float(np.degrees(np.arccos(np.clip(c, -1.0, 1.0))))

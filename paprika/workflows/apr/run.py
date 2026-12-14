@@ -189,22 +189,28 @@ def _is_hydrogen(atom) -> bool:
 
 
 def _solute_indices(cfg: Config, topology) -> list:
-    """Host + guest + dummy atom indices. Identical set and ordering in every
-    window (solvation appends water after them), which is what makes the
-    cross-window solute transplant in `_unjam` valid."""
-    keep = (cfg.host_resname, cfg.guest_resname) + _SOLUTE_RESNAMES
+    """Host + optional co-solute + guest + dummy atom indices. Identical set
+    and ordering in every window (solvation appends water after them), which
+    is what makes the cross-window solute transplant in `_unjam` valid."""
+    keep = (
+        (cfg.host_resname,)
+        + cfg.cosolute_resnames()
+        + (cfg.guest_resname,)
+        + _SOLUTE_RESNAMES
+    )
     return [a.index for a in _iter_atoms(topology) if a.residue.name in keep]
 
 
 def _host_guest_min_dist(cfg: Config, positions_nm, topology) -> float:
-    """Smallest host↔guest heavy-atom distance (nm)."""
+    """Smallest (host + optional co-solute)↔guest heavy-atom distance (nm)."""
     import numpy as np
     from scipy.spatial import cKDTree
 
+    stationary = (cfg.host_resname,) + cfg.cosolute_resnames()
     host = [
         a.index
         for a in _iter_atoms(topology)
-        if a.residue.name == cfg.host_resname and not _is_hydrogen(a)
+        if a.residue.name in stationary and not _is_hydrogen(a)
     ]
     guest = [
         a.index
@@ -934,9 +940,9 @@ def _is_shared_window(cfg: Config, tag: str, window: str) -> tuple[bool, str]:
 
 def run_window(cfg: Config, tag: str, window: str, ns: float, gpu_index: str) -> None:
     """Run minimize → equil → production for one (tag, window). Worker entry."""
-    if window.startswith("r") and not cfg.has_host_conformational():
+    if window.startswith("r") and not cfg.has_conformational():
         logger.info(
-            f"[{tag}/{window}] no host restraints — release contributes 0; skipping"
+            f"[{tag}/{window}] no conformational restraints — release contributes 0; skipping"
         )
         return
     shared, source = _is_shared_window(cfg, tag, window)
@@ -1001,9 +1007,9 @@ def _enumerate_jobs(cfg: Config, tags: list[str], window_filter: str, ns: float 
             w_ns = cfg.phase_ns(w) if ns is None else float(ns)
             if _production_complete(d, w_ns):
                 continue
-            if w.startswith("r") and not cfg.has_host_conformational():
+            if w.startswith("r") and not cfg.has_conformational():
                 logger.info(
-                    f"[{tag}/{w}] no host restraints — release contributes 0; "
+                    f"[{tag}/{w}] no conformational restraints — release contributes 0; "
                     f"not dispatching"
                 )
                 continue

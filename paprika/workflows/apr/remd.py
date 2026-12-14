@@ -1506,10 +1506,11 @@ def run_tag_remd(
 
     topo = app.PDBFile(str(dirs[0] / "system.pdb")).topology
     guest = [a.index for a in topo.atoms() if a.residue.name == cfg.guest_resname]
+    stationary = (cfg.host_resname,) + cfg.cosolute_resnames()
     host_heavy = [
         a.index
         for a in topo.atoms()
-        if a.residue.name == cfg.host_resname
+        if a.residue.name in stationary
         and a.element is not None
         and a.element.symbol != "H"
     ]

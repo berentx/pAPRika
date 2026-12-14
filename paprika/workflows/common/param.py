@@ -248,18 +248,55 @@ def parametrize_guest(cfg, P, guest_path: Path, par_dir: Path) -> tuple[Path, Pa
     return out_mol2, out_frcmod
 
 
+# ── Parametrize co-solute (optional, e.g. pre-bound guest in 2:1 APR) ────────
+
+
+def parametrize_cosolute(
+    cfg, P, cosolute_path: Path, par_dir: Path
+) -> tuple[Path, Path]:
+    par_dir.mkdir(parents=True, exist_ok=True)
+    out_mol2 = par_dir / "cosolute.mol2"
+    out_frcmod = par_dir / "cosolute.frcmod"
+
+    if out_mol2.exists() and out_frcmod.exists():
+        logger.info(f"cosolute params exist: {out_mol2}")
+        return out_mol2, out_frcmod
+
+    if cfg.cosolute_mol2 and cfg.cosolute_frcmod:
+        logger.info(f"cosolute params: copying override {cfg.cosolute_mol2}")
+        shutil.copy(cfg.input_path(cfg.cosolute_mol2), out_mol2)
+        shutil.copy(cfg.input_path(cfg.cosolute_frcmod), out_frcmod)
+        return out_mol2, out_frcmod
+
+    ff = detect_guest_ff(cfg.cosolute_resname)
+    if ff == "lipid21":
+        shutil.copy(P.data_dir / "lipid21" / "chl.lipid21.mol2", out_mol2)
+        shutil.copy(P.data_dir / "lipid21" / "chl.frcmod", out_frcmod)
+    else:
+        _antechamber(
+            cosolute_path,
+            cosolute_path.suffix[1:],
+            par_dir,
+            prefix="cosolute",
+            resname=cfg.cosolute_resname,
+            gaff=cfg.gaff,
+        )
+    logger.info(f"cosolute params written: {out_mol2}")
+    return out_mol2, out_frcmod
+
+
 # ── Top-level orchestrator ───────────────────────────────────────────────────
 
 
 def stage_param(cfg, P) -> dict:
     """
-    Run shared host + guest parametrization (idempotent), then atom-name
-    match the complex PDB. Returns {host_mol2, host_frcmod, guest_mol2,
-    guest_frcmod, complex_matched_pdb}.
+    Run shared host + guest (+ optional co-solute) parametrization (idempotent),
+    then atom-name match the complex PDB. Returns {host_mol2, host_frcmod,
+    guest_mol2, guest_frcmod, complex_matched[, cosolute_mol2, cosolute_frcmod]}.
 
     `cfg` supplies input file names, residue names, the GAFF flavour and the
     optional parameter overrides; `P` supplies the project directories
-    (root, data_dir, host/guest par dirs, complex_pdb).
+    (root, data_dir, host/guest/cosolute par dirs, complex_pdb).
     """
     host_path = cfg.input_path(cfg.host)
     guest_path = cfg.input_path(cfg.guest)
@@ -273,9 +310,28 @@ def stage_param(cfg, P) -> dict:
     host_mol2, host_frcmod = parametrize_host(cfg, P, host_path, P.host_par_dir)
     guest_mol2, guest_frcmod = parametrize_guest(cfg, P, guest_path, P.guest_par_dir)
 
+    extra_templates = {}
+    cosolute_out = {}
+    if getattr(cfg, "cosolute", None) and getattr(cfg, "cosolute_resname", None):
+        cosolute_path = cfg.input_path(cfg.cosolute)
+        if not cosolute_path.exists():
+            raise SystemExit(f"cosolute file not found: {cosolute_path}")
+        cos_dir = getattr(P, "cosolute_par_dir", None) or (P.root / "cosolute")
+        cos_mol2, cos_frcmod = parametrize_cosolute(cfg, P, cosolute_path, cos_dir)
+        extra_templates[cfg.cosolute_resname] = cos_mol2
+        cosolute_out = {"cosolute_mol2": cos_mol2, "cosolute_frcmod": cos_frcmod}
+
     matched = P.root / "complex_matched.pdb"
     if not matched.exists():
-        match_atom_names(host_mol2, guest_mol2, P.complex_pdb, matched)
+        match_atom_names(
+            host_mol2,
+            guest_mol2,
+            P.complex_pdb,
+            matched,
+            host_resname=cfg.host_resname,
+            guest_resname=cfg.guest_resname,
+            extra_templates=extra_templates or None,
+        )
     else:
         logger.info(f"using existing matched complex: {matched}")
 
@@ -284,5 +340,6 @@ def stage_param(cfg, P) -> dict:
         "host_frcmod": host_frcmod,
         "guest_mol2": guest_mol2,
         "guest_frcmod": guest_frcmod,
+        **cosolute_out,
         "complex_matched": matched,
     }
