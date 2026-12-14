@@ -268,6 +268,7 @@ def test_window_setup_defaults():
     assert c.k_dist == 2.5
     assert c.host_conformational is True
     assert c.rest2 is True and c.rest2_ramp_windows == 5
+    assert c.rest2_max_temp_K == "auto" and c.rest2_spacing == "linear-sqrt-s"
     assert c.shared_topology is True and c.remd is True and c.remd_cycle_ps == 2.0
     assert (c.ns_attach, c.ns_pull, c.ns_release) == (2.0, 5.0, 2.0)
 

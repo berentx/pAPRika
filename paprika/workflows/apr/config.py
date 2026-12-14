@@ -42,6 +42,16 @@ TAGS = {
 # The step interval follows the timestep, so frames stay FRAME_PS apart.
 FRAME_PS = 10.0
 
+# REST2 ramp spacing modes and two-ceiling auto-T_max defaults (Tier-1 BALANCED
+# from the RBFE rest2-ladder study): Fisher–Rao geodesic spacing linear-sqrt-s
+# (constant Δ√s across rungs), whole-guest pose-stability cap T_phys = 580 K,
+# per-atom hot–environment coupling c_atom = 7.7 (kT)^2/atom, and per-rung
+# residual REST2 exchange variance budget dV_budget = 1.0 (kT)^2.
+REST2_SPACINGS = ("linear-sqrt-s", "geom-T")
+REST2_T_PHYS_K = 580.0
+REST2_C_ATOM = 7.7
+REST2_DV_BUDGET = 1.0
+
 
 @dataclass
 class Config:
@@ -177,17 +187,22 @@ class Config:
     # and every box side >= 3 x the 9 Å cutoff (checked at build and run).
     engine: str = "openmm"
 
-    # REST2 ramp along the pull: guest-only solute tempering, one simulation
-    # per window (no replica exchange). Pull windows run at an effective guest
-    # temperature that ramps geometrically from temperature_K (p000) up to
-    # rest2_max_temp_K over rest2_ramp_windows windows, stays there, and ramps
+    # REST2 ramp along the pull: guest-only solute tempering. Pull windows run
+    # at an effective guest temperature that ramps from temperature_K (p000) up
+    # to rest2_max_temp_K over rest2_ramp_windows windows, plateaus, and ramps
     # back down so the last pull window is at temperature_K again. Attach and
-    # release windows are unscaled. The free-energy cost of changing the
-    # scaling is integrated from dU/ds recorded during production (analysis
-    # reports it as fe_rest2). Explicit solvent only.
+    # release windows are unscaled.
+    #   rest2_spacing: "linear-sqrt-s" (default, constant Δ√s Fisher–Rao
+    #     geodesic) or "geom-T" (legacy geometric temperature ramp).
+    #   rest2_max_temp_K: "auto" (two-ceiling min(T_exch(N_hot, R), 580 K)
+    #     from the guest atom count at build time) or an explicit float > T0.
+    # The free-energy cost of changing the scaling is integrated from dU/ds
+    # recorded during production (analysis reports it as fe_rest2). Explicit
+    # solvent only.
     rest2: bool = True
-    rest2_max_temp_K: float = 600.0
+    rest2_max_temp_K: Union[float, str] = "auto"
     rest2_ramp_windows: int = 5
+    rest2_spacing: str = "linear-sqrt-s"
 
     # Shared topology: every pull window gets exactly the atoms (same water
     # count, ions and residue order) of <tag>/complex/solvated.prmtop and the
@@ -464,8 +479,29 @@ class Config:
         if isinstance(n, bool) or not isinstance(n, int) or n < 1:
             errs.append("rest2_ramp_windows must be an integer >= 1")
             return errs
+        if not isinstance(self.rest2_spacing, str) or self.rest2_spacing not in REST2_SPACINGS:
+            errs.append(
+                f"rest2_spacing must be one of {REST2_SPACINGS}, "
+                f"got {self.rest2_spacing!r}"
+            )
         t_max = self.rest2_max_temp_K
-        if not isinstance(t_max, (int, float)) or not t_max > self.temperature_K:
+        if isinstance(t_max, str):
+            if t_max.strip().lower() != "auto":
+                errs.append(
+                    f"rest2_max_temp_K ({t_max!r}) must be 'auto' or a "
+                    f"number > temperature_K ({self.temperature_K})"
+                )
+            elif not REST2_T_PHYS_K > self.temperature_K:
+                errs.append(
+                    f"rest2_max_temp_K='auto' requires temperature_K "
+                    f"({self.temperature_K}) < {REST2_T_PHYS_K}"
+                )
+        elif (
+            isinstance(t_max, bool)
+            or not isinstance(t_max, (int, float))
+            or not math.isfinite(t_max)
+            or not t_max > self.temperature_K
+        ):
             errs.append(
                 f"rest2_max_temp_K ({t_max}) must be > temperature_K "
                 f"({self.temperature_K})"
@@ -521,15 +557,50 @@ class Config:
     def remd_cycles_per_frame(self) -> int:
         return int(round(FRAME_PS / float(self.remd_cycle_ps)))
 
-    def rest2_scales(self) -> list[float] | None:
+    def rest2_t_max(self, n_hot: Optional[int] = None) -> float:
+        """Resolved peak effective guest temperature (K) for REST2.
+
+        When ``rest2_max_temp_K`` is ``"auto"``, applies the two-ceiling rule
+        ``min(T_exch(n_hot, R), T_phys)`` with ``T_phys = 580 K``,
+        ``c_atom = 7.7 (kT)^2/atom``, and ``dV_budget = 1.0 (kT)^2`` (falling
+        back to ``T_phys`` if ``n_hot`` is not supplied). Otherwise returns
+        the explicit numeric ``rest2_max_temp_K``.
+        """
+        t_max = self.rest2_max_temp_K
+        if isinstance(t_max, str):
+            t_phys = REST2_T_PHYS_K
+            if n_hot is None:
+                return t_phys
+            if n_hot <= 0:
+                raise ValueError(f"n_hot must be > 0, got {n_hot}")
+            t0 = float(self.temperature_K)
+            n = int(self.rest2_ramp_windows)
+            dsqrt = math.sqrt(REST2_DV_BUDGET / (REST2_C_ATOM * float(n_hot)))
+            sqrt_s_exch = 1.0 - n * dsqrt
+            sqrt_s_phys = math.sqrt(t0 / t_phys)
+            sqrt_s = max(sqrt_s_exch, sqrt_s_phys)
+            return t0 / (sqrt_s * sqrt_s)
+        return float(t_max)
+
+    def rest2_scales(self, n_hot: Optional[int] = None) -> list[float] | None:
         """REST2 scaling factor s = T0 / T_eff for every pull window (in
         pull order), or None when rest2 is off. p000 and the last window are
-        at s = 1; T_eff is geometric in the ramps."""
+        at s = 1; ramp spacing follows ``rest2_spacing`` (``linear-sqrt-s``
+        default or legacy ``geom-T``)."""
         if not self.rest2:
             return None
         n_pull = len(self.pull_distances())
         n = int(self.rest2_ramp_windows)
-        t0, t_max = float(self.temperature_K), float(self.rest2_max_temp_K)
+        t0 = float(self.temperature_K)
+        t_max = self.rest2_t_max(n_hot=n_hot)
+        if self.rest2_spacing == "linear-sqrt-s":
+            sqrt_s_min = math.sqrt(t0 / t_max)
+            scales = []
+            for i in range(n_pull):
+                k = min(i, n, n_pull - 1 - i)
+                sqrt_s = 1.0 - (k / n) * (1.0 - sqrt_s_min)
+                scales.append(sqrt_s * sqrt_s)
+            return scales
         temps = []
         for i in range(n_pull):
             k = min(i, n, n_pull - 1 - i)

@@ -135,8 +135,8 @@ def build_window_system(
     # REST2 ramp: pull windows get the guest scaling terms (at their s = 1
     # defaults) and a rest2.json recording the window's s; see rest2.py.
     if phase == "pull" and cfg.rest2:
-        s = cfg.rest2_scales()[window_number]
         guest = rest2.guest_atoms(prmtop.topology, cfg.guest_resname)
+        s = cfg.rest2_scales(n_hot=len(guest))[window_number]
         counts = rest2.apply_rest2(system, guest)
         rest2.write_meta(out_xml.parent, s, cfg.temperature_K, counts)
 
@@ -200,11 +200,24 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
 
     if cfg.rest2:
         n_pull = len([w for w in window_list if w.startswith("p")])
-        if len(cfg.rest2_scales()) != n_pull:
+        n_hot = len(
+            rest2.guest_atoms(
+                app.AmberPrmtopFile(str(active_top)).topology, cfg.guest_resname
+            )
+        )
+        scales = cfg.rest2_scales(n_hot=n_hot)
+        if len(scales) != n_pull:
             raise RuntimeError(
-                f"[{tag}] rest2 schedule has {len(cfg.rest2_scales())} windows "
+                f"[{tag}] rest2 schedule has {len(scales)} windows "
                 f"but the restraints define {n_pull} pull windows"
             )
+        t_max = cfg.rest2_t_max(n_hot=n_hot)
+        mode = "auto" if isinstance(cfg.rest2_max_temp_K, str) else "explicit"
+        logger.info(
+            f"[{tag}] REST2: spacing={cfg.rest2_spacing}, "
+            f"T_max={t_max:.1f} K ({mode}, n_hot={n_hot}), "
+            f"ramp={cfg.rest2_ramp_windows}"
+        )
 
     shared = cfg.uses_shared_topology()
     dummy_ref = T.solvated_pdb if shared else None

@@ -148,9 +148,53 @@ def test_reporter_does_not_perturb_dynamics(tmp_path):
 
 def test_default_schedule_ramps():
     cfg = _cfg(rest2=True, r0=6.0, r1=24.0, pull_offset=0.4, pull_schedule=None)
+    assert cfg.rest2_spacing == "linear-sqrt-s"
+    assert cfg.rest2_max_temp_K == "auto"
+
+    # Default (n_hot=None falls back to T_phys = 580 K, linear-sqrt-s spacing)
     s = cfg.rest2_scales()
     temps = [300.0 / x for x in s]
     assert len(s) == 46
+    assert temps[:6] == pytest.approx(
+        [300.0, 336.8, 380.7, 433.9, 499.0, 580.0], abs=0.1
+    )
+    assert temps[-6:] == pytest.approx(
+        [580.0, 499.0, 433.9, 380.7, 336.8, 300.0], abs=0.1
+    )
+    assert all(t == pytest.approx(580.0) for t in temps[5:-5])
+    # Constant Δ√s across all 5 ramp rungs
+    dsqrt = np.diff(np.sqrt(s[:6]))
+    assert np.allclose(dsqrt, dsqrt[0])
+    assert s[0] == 1.0 and s[-1] == 1.0
+    assert _cfg(rest2=False).rest2_scales() is None
+
+
+def test_auto_t_max_two_ceiling():
+    cfg = _cfg(rest2=True, r0=6.0, r1=24.0, pull_offset=0.4, pull_schedule=None)
+    # Small/medium guests hit the T_phys = 580 K pose-stability ceiling
+    assert cfg.rest2_t_max(n_hot=20) == pytest.approx(580.0)
+    assert cfg.rest2_t_max(n_hot=40) == pytest.approx(580.0)
+    # Larger guests hit the exchange-budget ceiling T_exch < 580 K
+    assert cfg.rest2_t_max(n_hot=74) == pytest.approx(480.0, abs=0.2)
+    assert cfg.rest2_t_max(n_hot=150) == pytest.approx(412.4, abs=0.2)
+    s74 = cfg.rest2_scales(n_hot=74)
+    assert 300.0 / s74[5] == pytest.approx(480.0, abs=0.2)
+    dsqrt = np.diff(np.sqrt(s74[:6]))
+    assert np.allclose(dsqrt, dsqrt[0])
+
+
+def test_legacy_geom_T_and_explicit_t_max():
+    cfg = _cfg(
+        rest2=True,
+        rest2_max_temp_K=600.0,
+        rest2_spacing="geom-T",
+        r0=6.0,
+        r1=24.0,
+        pull_offset=0.4,
+        pull_schedule=None,
+    )
+    s = cfg.rest2_scales(n_hot=74)  # explicit float ignores n_hot
+    temps = [300.0 / x for x in s]
     assert temps[:6] == pytest.approx(
         [300.0, 344.6, 395.9, 454.7, 522.3, 600.0], abs=0.1
     )
@@ -158,12 +202,19 @@ def test_default_schedule_ramps():
         [600.0, 522.3, 454.7, 395.9, 344.6, 300.0], abs=0.1
     )
     assert all(t == pytest.approx(600.0) for t in temps[5:-5])
-    assert s[0] == 1.0 and s[-1] == 1.0
-    assert _cfg(rest2=False).rest2_scales() is None
 
 
 def test_rest2_validation():
     _cfg(rest2=True, r0=6.0, r1=12.0, pull_offset=0.5, pull_schedule=None).validate()
+    _cfg(
+        rest2=True,
+        rest2_max_temp_K="AUTO",
+        rest2_spacing="linear-sqrt-s",
+        r0=6.0,
+        r1=12.0,
+        pull_offset=0.5,
+        pull_schedule=None,
+    ).validate()
     with pytest.raises(ConfigError, match="needs >= 13 pull windows"):
         _cfg(
             rest2=True, r0=6.0, r1=11.5, pull_offset=0.5, pull_schedule=None
@@ -172,6 +223,14 @@ def test_rest2_validation():
         _cfg(rest2=True, implicit=True, remd=False).validate()
     with pytest.raises(ConfigError, match="rest2_max_temp_K"):
         _cfg(rest2=True, rest2_max_temp_K=300.0).validate()
+    with pytest.raises(ConfigError, match="rest2_max_temp_K"):
+        _cfg(rest2=True, rest2_max_temp_K=True).validate()
+    with pytest.raises(ConfigError, match="rest2_max_temp_K"):
+        _cfg(rest2=True, rest2_max_temp_K="fast").validate()
+    with pytest.raises(ConfigError, match="rest2_max_temp_K"):
+        _cfg(rest2=True, rest2_max_temp_K=float("nan")).validate()
+    with pytest.raises(ConfigError, match="rest2_spacing"):
+        _cfg(rest2=True, rest2_spacing="linear-s").validate()
     with pytest.raises(ConfigError, match="rest2_ramp_windows"):
         _cfg(rest2=True, rest2_ramp_windows=0).validate()
     with pytest.raises(ConfigError, match="rest2 must be"):

@@ -118,16 +118,22 @@ platform: CUDA               # CUDA | OpenCL | CPU | Reference
 # with ~15 % allowance for the first-NPT compression of fresh boxes).
 engine: openmm
 
-# --- REST2 ramp along the pull (guest solute tempering, no exchange) --------
+# --- REST2 ramp along the pull (guest solute tempering) ---------------------
 # Pull windows run with the guest scaled to an effective temperature that
-# rises geometrically from temperature_K at p000 to rest2_max_temp_K over
+# ramps from temperature_K at p000 up to rest2_max_temp_K over
 # rest2_ramp_windows windows, plateaus, and comes back down to temperature_K
-# at the last pull window. The scaling work (∫<dU/ds> ds, from dU/ds recorded
-# every frame) is added to the pull and reported as fe_rest2. Needs
-# >= 2*rest2_ramp_windows + 3 pull windows; explicit solvent only.
+# at the last pull window.
+#   rest2_spacing: linear-sqrt-s (default, constant Δ√s Fisher–Rao geodesic)
+#                  or geom-T (legacy geometric temperature ramp).
+#   rest2_max_temp_K: auto (two-ceiling min(T_exch(N_hot, R), 580 K) from the
+#                  guest atom count) or an explicit temperature > temperature_K.
+# The scaling work (∫<dU/ds> ds, from dU/ds recorded every frame) is added to
+# the pull and reported as fe_rest2. Needs >= 2*rest2_ramp_windows + 3 pull
+# windows; explicit solvent only.
 rest2: true
-rest2_max_temp_K: 600.0
-rest2_ramp_windows: 5       # 5 → 300, 345, 396, 455, 523, 600 K
+rest2_max_temp_K: auto
+rest2_ramp_windows: 5       # linear-sqrt-s at 580 K → 300, 337, 381, 434, 499, 580 K
+rest2_spacing: linear-sqrt-s
 
 # --- Shared topology / replica exchange --------------------------------------
 # shared_topology: every pull window is trimmed to the water count, ions and
