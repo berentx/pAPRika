@@ -96,6 +96,7 @@ def leap_inputs(cfg: Config, P, dummy_dir: Path | None = None) -> LeapInputs:
         ],
         dummy_dir=dummy_dir,
         extra_lines=list(cfg.extra_leap_lines or []),
+        water_model=cfg.water_model,
     )
 
 

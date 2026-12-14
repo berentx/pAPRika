@@ -93,6 +93,7 @@ d0_ang: 6.0                  # |z| offset of dummy D1 from G1 (Å)
 # without a clear ring axis); guest = g1 → g2 vector along +Z (legacy).
 host_axis: principal
 implicit: false              # true: GB (HCT), no water box, no barostat
+water_model: tip3p           # explicit solvent: tip3p | opc | opc3 | tip4pew
 margin_ang: 15.0             # solvent margin added to the box (Å)
 ion_conc_m: 0.01             # NaCl concentration (M)
 

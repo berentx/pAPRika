@@ -18,6 +18,12 @@ import parmed as pmd
 logger = logging.getLogger("leap")
 
 WATER_RESNAMES = ("WAT", "HOH", "TIP3")
+WATER_MODELS = {
+    "tip3p": ("leaprc.water.tip3p", "TIP3PBOX"),
+    "opc": ("leaprc.water.opc", "OPCBOX"),
+    "opc3": ("leaprc.water.opc3", "OPC3BOX"),
+    "tip4pew": ("leaprc.water.tip4pew", "TIP4PEWBOX"),
+}
 HMR_HYDROGEN_MASS = 3.024
 
 
@@ -29,18 +35,30 @@ class LeapInputs:
     dummy_dir: directory holding dummy.frcmod + dm{1,2,3}.mol2, or None.
     extra_lines: raw tleap lines inserted right after the `source` block and
         before any template is loaded (e.g. `addAtomTypes` for q4md hosts).
+    water_model: Amber water model key in WATER_MODELS ('tip3p', 'opc', etc.).
     """
 
     gaff: str
     templates: List[Tuple[str, Path, Path]]
     dummy_dir: Optional[Path] = None
     extra_lines: List[str] = field(default_factory=list)
+    water_model: str = "tip3p"
+
+
+def _water_spec(water_model: str) -> Tuple[str, str]:
+    key = (water_model or "tip3p").lower()
+    if key not in WATER_MODELS:
+        raise ValueError(
+            f"unknown water_model {water_model!r}; valid: {sorted(WATER_MODELS)}"
+        )
+    return WATER_MODELS[key]
 
 
 def _header(inp: LeapInputs, water: bool) -> List[str]:
     lines = [f"source leaprc.{inp.gaff}", "source leaprc.lipid21"]
     if water:
-        lines.append("source leaprc.water.tip3p")
+        leaprc, _ = _water_spec(inp.water_model)
+        lines.append(f"source {leaprc}")
     lines.append("set default PBRadii mbondi2")
     # Custom atom types / extra parameter sets must load before the templates.
     lines += list(inp.extra_lines or [])
@@ -93,9 +111,10 @@ def build_vacuum(inp: LeapInputs, model_pdb: Path, out_dir: Path, prefix: str):
 
 def _solvate_lines(inp, model_pdb, pad, n_ions, save_prefix, save_pdb):
     pad_x, pad_y, pad_z = pad
+    _, box_name = _water_spec(inp.water_model)
     lines = _header(inp, water=True) + [
         f"model = loadpdb {Path(model_pdb).resolve()}",
-        f"solvateBox model TIP3PBOX {{ {pad_x:.3f} {pad_y:.3f} {pad_z:.3f} }}",
+        f"solvateBox model {box_name} {{ {pad_x:.3f} {pad_y:.3f} {pad_z:.3f} }}",
         "addionsrand model Na+ 0",
         "addionsrand model Cl- 0",
     ]

@@ -17,6 +17,7 @@ import numpy as np
 import yaml
 
 from ..common.engine import ENGINES, cupotential_import_error
+from ..common.leap import WATER_MODELS
 from ..common.openmm_run import PLATFORMS
 
 try:
@@ -135,6 +136,7 @@ class Config:
     # <tag>/complex/solvated.* hold the UNSOLVATED complex (HMR applied if
     # use_hmr) so every later stage reads the same file names.
     implicit: bool = False
+    water_model: str = "tip3p"  # explicit solvent model: tip3p | opc | opc3 | tip4pew
     margin_ang: float = 15.0
     ion_conc_m: float = 0.01
 
@@ -343,6 +345,13 @@ class Config:
             errors.append("host_conformational: true needs host_fc > 0")
         if self.host_axis not in HOST_AXES:
             errors.append(f"host_axis {self.host_axis!r} not in {list(HOST_AXES)}")
+        if (
+            not isinstance(self.water_model, str)
+            or self.water_model.lower() not in WATER_MODELS
+        ):
+            errors.append(
+                f"water_model {self.water_model!r} not in {sorted(WATER_MODELS)}"
+            )
         for k in ("k_beta", "k_host_angle", "k_angle"):
             if not _is_positive_number(getattr(self, k)):
                 errors.append(f"{k} must be a positive number (kcal/mol/rad²)")

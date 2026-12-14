@@ -314,3 +314,15 @@ def test_rejected_geometry_options(tmp_path, extra, msg):
 def test_beta_target_nan_rejected():
     with pytest.raises(ConfigError, match="beta_target"):
         Config(**ANCHORS, beta_target=float("nan")).validate()
+
+
+@pytest.mark.parametrize("wm", ["tip3p", "opc", "opc3", "tip4pew", "OPC"])
+def test_water_model_accepted(wm):
+    c = Config(**ANCHORS, water_model=wm)
+    c.validate()
+    assert c.water_model == wm
+
+
+def test_water_model_unknown_rejected():
+    with pytest.raises(ConfigError, match="water_model"):
+        Config(**ANCHORS, water_model="spce").validate()
