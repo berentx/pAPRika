@@ -259,11 +259,13 @@ def test_window_setup_defaults():
     c = Config()
     assert c.r0 == 6.0 and c.r1 == 24.0 and c.pull_offset == 0.5
     assert c.pull_schedule == [
-        {"r_start": 6.0, "r_end": 14.0, "delta": 0.35},
-        {"r_start": 14.0, "r_end": 18.0, "delta": 0.40},
-        {"r_start": 18.0, "r_end": 24.5, "delta": 0.50},
+        {"r_start": 6.0, "r_end": 8.0, "delta": 0.40},
+        {"r_start": 8.0, "r_end": 22.0, "delta": 0.50},
+        {"r_start": 22.0, "r_end": 24.50, "delta": 0.45},
     ]
-    assert c.k_dist == 4.0
+    assert len(c.attach_fractions.split()) == 10
+    assert len(c.release_fractions.split()) == 10
+    assert c.k_dist == 2.5
     assert c.host_conformational is True
     assert c.rest2 is True and c.rest2_ramp_windows == 5
     assert c.shared_topology is True and c.remd is True and c.remd_cycle_ps == 2.0

@@ -60,13 +60,17 @@ class Config:
     g1: str = "O1"
     g2: str = "C4"
 
-    # APR window schedule
+    # APR window schedule (equal-variance / thermodynamic-length spaced from
+    # 43-run AsyncRE+REST2 empirical metrics + B0036_up A/B validation:
+    # low-end-tuned 10-window attach for low TI bias and >=33% worst-host
+    # acceptance; k_dist=2.5 kcal/mol/A^2 with 0.40/0.50/0.45 A pull spacing
+    # for flat 25–38% pull acceptance and ~20% fewer windows; equal-SEM
+    # ascending release spacing across the 12–75% band).
     attach_fractions: str = (
-        "0.00 0.40 0.80 1.60 2.40 4.00 5.50 8.65 11.80 "
-        "18.10 24.40 37.00 49.60 74.80 100.00"
+        "0.00 0.70 2.20 5.20 10.50 18.50 30.00 46.50 69.50 100.00"
     )
     release_fractions: str = (
-        "0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 " "74.80 100.00"
+        "0.00 5.80 12.00 19.30 27.30 36.60 46.00 59.20 74.90 100.00"
     )
     r0: float = 6.0  # initial D1↔G1 distance (Å) — first pull target
     r1: float = 24.0  # final D1↔G1 distance (Å) — clears 9 Å cutoff in bulk
@@ -84,18 +88,20 @@ class Config:
     # k_dist (non-uniform pull force constants are rejected: attach ends at
     # k_dist and the TI analysis assumes one pull force constant).
     #
-    # Default: 0.35 Å in the cavity-exit zone (6–14 Å) for ~30–35% AsyncRE
-    # acceptance, 0.40 Å bridge (14–18 Å), 0.50 Å bulk tail (18–24 Å).
+    # Default (calibrated for k_dist=2.5 kcal/mol/Å²): 0.40 Å in the bound
+    # cavity (6–8 Å), 0.50 Å across the flat harmonic metric zone (8–22 Å,
+    # ~30% AsyncRE acceptance), and 0.45 Å over the final REST2 ramp-down tail
+    # (22–24.25 Å, ~25–30% acc).
     pull_schedule: Optional[List] = field(
         default_factory=lambda: [
-            {"r_start": 6.0, "r_end": 14.0, "delta": 0.35},
-            {"r_start": 14.0, "r_end": 18.0, "delta": 0.40},
-            {"r_start": 18.0, "r_end": 24.5, "delta": 0.50},
+            {"r_start": 6.0, "r_end": 8.0, "delta": 0.40},
+            {"r_start": 8.0, "r_end": 22.0, "delta": 0.50},
+            {"r_start": 22.0, "r_end": 24.50, "delta": 0.45},
         ]
     )
 
     # Force constants
-    k_dist: float = 4.0  # kcal/mol/Å² — distance pull force constant (uniform fallback)
+    k_dist: float = 2.5  # kcal/mol/Å² — distance pull force constant (uniform fallback)
     k_angle: float = 100.0  # kcal/mol/rad² — D2-D1-G1 (θ, pull-axis) angle
     # Guest orientation angle β = D1-G1-G2. beta_target: "auto" (measured in
     # the aligned build pose; >= 170° snaps to 180°), a constant angle in

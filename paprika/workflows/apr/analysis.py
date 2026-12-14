@@ -77,7 +77,10 @@ def _phase_lambdas(restraints, phase: str) -> list[float]:
         if phase == "pull":
             return vals
         top = max(abs(v) for v in vals)
-        return [v / top for v in vals]
+        norm = [v / top for v in vals]
+        # Core paprika/analysis.py sorts attach/release windows by ascending
+        # force_constants (0 -> 1) when constructing fe_matrix/sem_matrix.
+        return sorted(norm) if phase == "release" else norm
     raise RuntimeError(f"no restraint changes its {key} in phase={phase}")
 
 

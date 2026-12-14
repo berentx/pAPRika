@@ -132,10 +132,12 @@ def test_phase_lambdas_are_force_constant_fractions():
 
 
 def test_release_lambdas_are_force_constant_fractions():
+    # Core paprika/analysis.py sorts release windows by ascending force_constants
+    # (0 -> 1) when building fe_matrix/sem_matrix, so _phase_lambdas matches it.
     r = types.SimpleNamespace(
         phase={"release": {"targets": [108.7] * 3, "force_constants": [6.0, 1.5, 0.0]}}
     )
-    assert analysis._phase_lambdas([r], "release") == pytest.approx([1.0, 0.25, 0.0])
+    assert analysis._phase_lambdas([r], "release") == pytest.approx([0.0, 0.25, 1.0])
 
 
 # ── orientation averaging ────────────────────────────────────────────────────

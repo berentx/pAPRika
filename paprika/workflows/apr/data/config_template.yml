@@ -48,21 +48,27 @@ exclude_flagged_tags: false
 share_phases: {}
 
 # --- APR windows --------------------------------------------------------------
-attach_fractions: 0.00 0.40 0.80 1.60 2.40 4.00 5.50 8.65 11.80 18.10 24.40 37.00 49.60 74.80 100.00
-release_fractions: 0.00 0.40 0.80 2.40 5.50 11.80 24.40 49.60 74.80 100.00
+# Equal-variance / thermodynamic-length defaults (from 43-run AsyncRE+REST2
+# empirical metrics + B0036_up A/B validation): low-end-tuned 10-window attach
+# (>=33% worst-host acc, low TI bias), k_dist=2.5 with 0.40/0.50/0.45 Å pull
+# spacing (~25–38% flat acc, ~20% fewer windows), and ascending equal-SEM
+# release spacing across the 12–75% band where ~84% of release variance sits.
+attach_fractions: 0.00 0.70 2.20 5.20 10.50 18.50 30.00 46.50 69.50 100.00
+release_fractions: 0.00 5.80 12.00 19.30 27.30 36.60 46.00 59.20 74.90 100.00
 r0: 6.0                      # D1↔G1 distance in the bound state / first pull target (Å)
 r1: 24.0                     # last pull target (Å) — clears 9 Å cutoff in bulk
 pull_offset: 0.5             # pull window spacing (Å)
 # Non-uniform pull spacing: contiguous zones starting at r0 (set to null to
-# use uniform r0..r1 at pull_offset). Default puts 0.35 Å in the cavity-exit
-# zone (6–14 Å) for ~30–35% AsyncRE acceptance, 0.40 Å bridge, 0.50 Å bulk.
+# use uniform r0..r1 at pull_offset). Default (calibrated for k_dist=2.5) puts
+# 0.40 Å in the bound cavity (6–8 Å), 0.50 Å across the flat harmonic metric
+# zone (8–22 Å), and 0.45 Å over the REST2 ramp-down tail (22–24.25 Å).
 pull_schedule:
-  - {r_start: 6.0,  r_end: 14.0, delta: 0.35}
-  - {r_start: 14.0, r_end: 18.0, delta: 0.40}
-  - {r_start: 18.0, r_end: 24.5, delta: 0.50}
+  - {r_start: 6.0,  r_end: 8.0,   delta: 0.40}
+  - {r_start: 8.0,  r_end: 22.0,  delta: 0.50}
+  - {r_start: 22.0, r_end: 24.50, delta: 0.45}
 
 # --- Force constants ----------------------------------------------------------
-k_dist: 4.0                  # D1↔G1 distance (kcal/mol/Å²)
+k_dist: 2.5                  # D1↔G1 distance (kcal/mol/Å²)
 k_angle: 100.0               # D2-D1-G1 angle θ, sets the pull axis (kcal/mol/rad²)
 k_beta: 25.0                 # D1-G1-G2 angle β, guest orientation (kcal/mol/rad²)
 # β target, constant across attach/pull/release: auto (measured in the aligned
