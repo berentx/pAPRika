@@ -502,3 +502,32 @@ def test_cupotential_live_box_swap_matches_fresh_context():
     fresh.setPositions(pos_b)
     e3, _ = ev(fresh)
     assert abs(e1 - e3) < 5e-4 * abs(e3)
+
+
+def test_async_re_mixing_diagnostics():
+    """AsyncRE.stats() reports displacement, visited span, cut crossings,
+    interior bottleneck count, and active residence (excluding idle res_cur=0 churn)."""
+    coord = remd.AsyncRE([10] * 6, [0] * 6, 1, 5, np.random.default_rng(0))
+    # Give every replica at least 1 active cycle, then swap 0<->1, 1<->2, 2<->3
+    for r in range(6):
+        coord.res_cur[r] = 2
+    coord._swap(0, 1)  # rep 0 -> 1, rep 1 -> 0
+    # Back-to-back idle swap with res_cur == 0 must NOT dilute active residence
+    coord._swap(1, 2)  # rep 0 -> 2 (res_cur=0), rep 2 -> 1 (res_cur=2)
+    coord._swap(2, 3)  # rep 0 -> 3 (res_cur=0), rep 3 -> 2 (res_cur=2)
+
+    st = coord.stats()
+    mx = st["mixing"]
+    # state_of = [3, 0, 1, 2, 4, 5], dk = [3, -1, -1, -1, 0, 0]
+    assert mx["max_displacement"] == 3
+    assert mx["rms_displacement"] == pytest.approx(math.sqrt(12 / 6))
+    assert mx["mean_abs_displacement"] == pytest.approx(6 / 6)
+    assert mx["max_visited_span"] == 3
+    assert mx["cut_crossings"] == [1, 1, 1, 0, 0]
+    # Interior cuts are indices 1, 2, 3 -> cut 3 has 0 crossings (bottleneck!)
+    assert mx["interior_zero_crossings"] == 1
+    # Active residence excludes res_cur == 0 swaps, so every recorded active
+    # state has active residence == 2.0 (unlike raw mean_residence_cycles < 2.0).
+    assert st["mean_active_residence_cycles"][0] == pytest.approx(2.0)
+    assert st["mean_active_residence_cycles"][1] == pytest.approx(2.0)
+    assert st["mean_residence_cycles"][1] < 2.0

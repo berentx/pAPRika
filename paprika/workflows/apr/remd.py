@@ -790,8 +790,12 @@ class AsyncRE:
         self.rand_acc = 0
         self.round_trips = np.zeros(K, dtype=int)
         self.rt_dir = [None] * K
+        self.visited_min = list(range(K))
+        self.visited_max = list(range(K))
         self.res_sum = np.zeros(K, dtype=float)
         self.res_n = np.zeros(K, dtype=int)
+        self.active_res_sum = np.zeros(K, dtype=float)
+        self.active_res_n = np.zeros(K, dtype=int)
         self.res_cur = np.zeros(K, dtype=int)
         self.n_cycles = 0
         for r in range(K):
@@ -863,9 +867,20 @@ class AsyncRE:
         for r, k in ((ra, ka), (rb, kb)):
             self.res_sum[k] += self.res_cur[r]
             self.res_n[k] += 1
+            if self.res_cur[r] > 0:
+                self.active_res_sum[k] += self.res_cur[r]
+                self.active_res_n[k] += 1
             self.res_cur[r] = 0
         self.replica_at[ka], self.replica_at[kb] = rb, ra
         self.state_of[ra], self.state_of[rb] = kb, ka
+        if kb < self.visited_min[ra]:
+            self.visited_min[ra] = kb
+        elif kb > self.visited_max[ra]:
+            self.visited_max[ra] = kb
+        if ka < self.visited_min[rb]:
+            self.visited_min[rb] = ka
+        elif ka > self.visited_max[rb]:
+            self.visited_max[rb] = ka
         self._track_ends(ra)
         self._track_ends(rb)
 
@@ -924,6 +939,35 @@ class AsyncRE:
             (float(s) / n if n else None)
             for s, n in zip(self.res_sum.tolist(), self.res_n.tolist())
         ]
+        active_res = [
+            (float(s) / n if n else None)
+            for s, n in zip(
+                self.active_res_sum.tolist(), self.active_res_n.tolist()
+            )
+        ]
+        if self.K > 0:
+            dk = np.asarray(self.state_of, dtype=float) - np.arange(
+                self.K, dtype=float
+            )
+            spans = np.asarray(self.visited_max, dtype=int) - np.asarray(
+                self.visited_min, dtype=int
+            )
+            rms_disp = float(np.sqrt(np.mean(dk**2)))
+            mean_abs_disp = float(np.mean(np.abs(dk)))
+            max_disp = int(np.max(np.abs(dk)))
+            mean_span = float(np.mean(spans))
+            max_span = int(np.max(spans))
+            cut_cross = [
+                int(sum(1 for r in range(k + 1) if self.state_of[r] > k))
+                for k in range(self.K - 1)
+            ]
+            # Interior cuts exclude the two terminal cuts (0|1 and K-2|K-1).
+            interior = cut_cross[1:-1] if len(cut_cross) > 2 else cut_cross
+            zero_cross = int(sum(1 for c in interior if c == 0))
+        else:
+            rms_disp = mean_abs_disp = mean_span = 0.0
+            max_disp = max_span = zero_cross = 0
+            cut_cross = []
         return {
             "n_cycles": int(self.n_cycles),
             "pair_attempts": self.pair_att.tolist(),
@@ -934,6 +978,16 @@ class AsyncRE:
             "round_trips": self.round_trips.tolist(),
             "round_trips_total": int(self.round_trips.sum()),
             "mean_residence_cycles": res,
+            "mean_active_residence_cycles": active_res,
+            "mixing": {
+                "rms_displacement": rms_disp,
+                "mean_abs_displacement": mean_abs_disp,
+                "max_displacement": max_disp,
+                "mean_visited_span": mean_span,
+                "max_visited_span": max_span,
+                "cut_crossings": cut_cross,
+                "interior_zero_crossings": zero_cross,
+            },
         }
 
     def load_stats(self, d: dict) -> None:
@@ -1566,6 +1620,33 @@ def run_tag_remd(
             backend.close()
         snapshot(final=coord.done())
     st = coord.stats()
+    mixing = dict(st["mixing"])
+    mean_ns = (
+        float(np.mean(coord.cycles)) * float(cfg.remd_cycle_ps) / 1000.0
+        if K > 0
+        else 0.0
+    )
+    rms_dk = float(mixing["rms_displacement"])
+    eff_dk = (rms_dk**2 / (2.0 * mean_ns)) if mean_ns > 0 else None
+    est_rt_ns = (
+        ((K - 1) ** 2 / eff_dk)
+        if (eff_dk is not None and eff_dk > 0 and K > 1)
+        else None
+    )
+    n_att = sum(1 for w in windows if w.startswith("a"))
+    att_to_pull = (
+        float(sum(1 for r in range(n_att) if coord.state_of[r] >= n_att) / n_att)
+        if (0 < n_att < K)
+        else None
+    )
+    mixing.update(
+        {
+            "mean_ns_per_replica": mean_ns,
+            "effective_Dk_states2_per_ns": eff_dk,
+            "est_round_trip_ns": est_rt_ns,
+            "attach_pull_crossing_frac": att_to_pull,
+        }
+    )
     summary = {
         "tag": tag,
         "windows": windows,
@@ -1579,6 +1660,10 @@ def run_tag_remd(
         "round_trips_total": st["round_trips_total"],
         "round_trips_per_replica": st["round_trips"],
         "mean_residence_cycles": dict(zip(windows, st["mean_residence_cycles"])),
+        "mean_active_residence_cycles": dict(
+            zip(windows, st["mean_active_residence_cycles"])
+        ),
+        "mixing": mixing,
         "random_pair_acceptance": (
             st["random_accepts"] / st["random_attempts"]
             if st["random_attempts"]
@@ -1589,8 +1674,12 @@ def run_tag_remd(
         "elapsed_s": time.time() - t_start,
     }
     _write_json(out_dir / SUMMARY_JSON, summary)
+    dk_s = f"{eff_dk:.1f} states²/ns" if eff_dk is not None else "n/a"
+    rt_s = f"{est_rt_ns:.0f} ns" if est_rt_ns is not None else "n/a"
     logger.info(
         f"[{tag}] REMD done: {st['n_cycles']} cycles, "
-        f"{st['round_trips_total']} round trips → {out_dir / SUMMARY_JSON}"
+        f"{st['round_trips_total']} round trips, "
+        f"RMS Δk={rms_dk:.1f} states (D_k={dk_s}, est τ_RT={rt_s}, "
+        f"zero-cross cuts={mixing['interior_zero_crossings']}) → {out_dir / SUMMARY_JSON}"
     )
     return summary
