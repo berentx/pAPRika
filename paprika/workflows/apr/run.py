@@ -9,11 +9,17 @@ production.{pdb,rst,dcd,log}}. Idempotent — skips if production.pdb exists.
 
 from __future__ import annotations
 
+import contextlib
 import fnmatch
 import io
 import json
 import logging
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
 
 import numpy as np
 import openmm
@@ -224,10 +230,47 @@ def _load_donor_positions_nm(path: Path) -> np.ndarray:
     )
 
 
+# Maximum recursive depth for on-demand neighbour equilibration inside
+# `_reseed_from_neighbors` (prevents unbounded cascading across a broken ladder).
+_MAX_RESEED_DEPTH = 2
+
+
+@contextlib.contextmanager
+def _window_equil_lock(window_dir: Path, *, blocking: bool = True):
+    """Advisory per-window lock around equilibration (`<window>/.equil.lock`).
+
+    Yields ``True`` when the lock is acquired, or ``False`` when ``blocking=False``
+    and another worker is currently equilibrating this window. Prevents duplicate
+    GPU work and concurrent writes when `_reseed_from_neighbors` checks whether a
+    neighbour can be equilibrated on demand.
+    """
+    if fcntl is None:
+        yield True
+        return
+    lock_path = window_dir / ".equil.lock"
+    fd = open(lock_path, "a+")
+    mode = fcntl.LOCK_EX if blocking else (fcntl.LOCK_EX | fcntl.LOCK_NB)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd.fileno(), mode)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        fd.close()
+
+
 def _donor_solute_pose(cfg: Config, window_dir: Path, topology, n_solute: int):
     """Solute coordinates (nm) from the nearest λ-neighbour that is itself clean.
 
-    Searches neighbours (±1, ±2, ±3) in two passes:
+    Searches neighbours (±1, ±2, ±3, ±4) in two passes:
       1. equilibrated coordinates (``equilibration.rst``) — preferred
       2. minimized or initial coordinates (``minimized.pdb``, ``system.pdb``) —
          available even when neighbours have not finished equilibration yet.
@@ -238,7 +281,7 @@ def _donor_solute_pose(cfg: Config, window_dir: Path, topology, n_solute: int):
     """
     name = window_dir.name
     phase, num = name[0], int(name[1:])
-    offsets = (-1, 1, -2, 2, -3, 3)
+    offsets = (-1, 1, -2, 2, -3, 3, -4, 4)
 
     # Pass 1: equilibrated neighbours; Pass 2: minimized / initial neighbours.
     source_passes = (("equilibration.rst",), ("minimized.pdb", "system.pdb"))
@@ -270,6 +313,41 @@ def _donor_solute_pose(cfg: Config, window_dir: Path, topology, n_solute: int):
                 yield f"{cand.name}/{src}", pos[:n_solute]
 
 
+def _try_transplant_solute(
+    cfg: Config,
+    sim,
+    window_dir: Path,
+    base_positions_nm: np.ndarray,
+    n_solute: int,
+    donor_label: str,
+    donor_solute: np.ndarray,
+) -> bool:
+    """Apply `donor_solute` onto `base_positions_nm`, re-minimize, and verify
+    the guest is no longer jammed. Returns True on success."""
+    pos = base_positions_nm.copy()
+    pos[:n_solute] = donor_solute
+    sim.context.setPositions(pos * unit.nanometer)
+    try:
+        _minimize_with_clash_recovery(sim, window_dir)
+    except MinimizationError as exc:
+        logger.warning(
+            f"[{window_dir.name}] donor {donor_label} failed minimization: {exc}"
+        )
+        return False
+    cur = np.asarray(
+        sim.context.getState(getPositions=True)
+        .getPositions(asNumpy=True)
+        .value_in_unit(unit.nanometer),
+        dtype=float,
+    )
+    d = _host_guest_min_dist(cfg, cur, sim.topology)
+    logger.warning(
+        f"[{window_dir.name}] reseeded from {donor_label}: "
+        f"host–guest min now {d * 10:.2f} Å"
+    )
+    return d >= JAM_MIN_DIST_NM
+
+
 def _reseed_from_neighbors(
     cfg: Config,
     sim,
@@ -277,9 +355,19 @@ def _reseed_from_neighbors(
     *,
     reason: str,
     base_positions_nm: np.ndarray | None = None,
+    gpu_index: str | None = None,
+    _reseed_depth: int = 0,
 ) -> None:
     """Copy a clean solute pose from a neighbouring window (equilibrated first,
-    then minimized/initial) onto this window's solvent and re-minimize."""
+    then minimized/initial) onto this window's solvent and re-minimize.
+
+    If no clean donor is already on disk and ``gpu_index`` is supplied (within
+    ``_MAX_RESEED_DEPTH``), equilibrates the nearest idle neighbour window
+    (−1, +1, −2, +2) on demand under a non-blocking per-window lock and copies
+    its fresh ``equilibration.rst`` solute pose. Neighbours currently being
+    equilibrated by another worker are skipped (not raced) so the pool-level
+    retry pass can reseed from them once they finish.
+    """
     n_solute = len(_solute_indices(cfg, sim.topology))
     if base_positions_nm is None:
         base_positions_nm = np.asarray(
@@ -294,29 +382,75 @@ def _reseed_from_neighbors(
         cfg, window_dir, sim.topology, n_solute
     ):
         tried.append(donor_label)
-        pos = base_positions_nm.copy()
-        pos[:n_solute] = donor_solute
-        sim.context.setPositions(pos * unit.nanometer)
-        try:
-            _minimize_with_clash_recovery(sim, window_dir)
-        except MinimizationError as exc:
-            logger.warning(
-                f"[{window_dir.name}] donor {donor_label} failed minimization: {exc}"
-            )
-            continue
-        cur = np.asarray(
-            sim.context.getState(getPositions=True)
-            .getPositions(asNumpy=True)
-            .value_in_unit(unit.nanometer),
-            dtype=float,
-        )
-        d = _host_guest_min_dist(cfg, cur, sim.topology)
-        logger.warning(
-            f"[{window_dir.name}] reseeded from {donor_label}: "
-            f"host–guest min now {d * 10:.2f} Å"
-        )
-        if d >= JAM_MIN_DIST_NM:
+        if _try_transplant_solute(
+            cfg, sim, window_dir, base_positions_nm, n_solute, donor_label, donor_solute
+        ):
             return
+
+    if gpu_index is not None and _reseed_depth < _MAX_RESEED_DEPTH:
+        name = window_dir.name
+        phase, num = name[0], int(name[1:])
+        for delta in (-1, 1, -2, 2):
+            cand = window_dir.parent / f"{phase}{num + delta:03d}"
+            if (
+                not cand.is_dir()
+                or not (cand / "system.xml").exists()
+                or not (cand / "system.pdb").exists()
+                or (cand / "equilibration.rst").exists()
+            ):
+                continue
+            with _window_equil_lock(cand, blocking=False) as acquired:
+                if not acquired:
+                    logger.info(
+                        f"[{name}] neighbour {cand.name} is currently equilibrating "
+                        f"in another worker; deferring inline equilibration"
+                    )
+                    continue
+                if not (cand / "equilibration.rst").exists():
+                    logger.warning(
+                        f"[{name}] no clean donor on disk; equilibrating idle "
+                        f"neighbour {cand.name} on demand (depth {_reseed_depth + 1})"
+                    )
+                    try:
+                        _run_minimize_and_equil(
+                            cfg,
+                            cand,
+                            gpu_index,
+                            _reseed_depth=_reseed_depth + 1,
+                            _lock_held=True,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            f"[{name}] on-demand equilibration of {cand.name} "
+                            f"failed: {exc}"
+                        )
+                        continue
+            rst = cand / "equilibration.rst"
+            if not rst.exists():
+                continue
+            try:
+                pos = _load_donor_positions_nm(rst)
+            except Exception as exc:
+                logger.warning(f"[{name}] failed to read {cand.name}/equilibration.rst: {exc}")
+                continue
+            if len(pos) < n_solute or not np.all(np.isfinite(pos[:n_solute])):
+                continue
+            d_min = _host_guest_min_dist(cfg, pos, sim.topology)
+            if d_min < JAM_MIN_DIST_NM:
+                continue
+            donor_label = f"{cand.name}/equilibration.rst(on-demand)"
+            tried.append(donor_label)
+            if _try_transplant_solute(
+                cfg,
+                sim,
+                window_dir,
+                base_positions_nm,
+                n_solute,
+                donor_label,
+                pos[:n_solute],
+            ):
+                return
+
     donors_str = ", ".join(tried) if tried else "none available"
     raise MinimizationError(
         f"[{window_dir.name}] recovery failed after searching neighbours "
@@ -325,7 +459,13 @@ def _reseed_from_neighbors(
 
 
 def _unjam(
-    cfg: Config, sim, window_dir: Path, base_positions_nm: np.ndarray | None = None
+    cfg: Config,
+    sim,
+    window_dir: Path,
+    base_positions_nm: np.ndarray | None = None,
+    *,
+    gpu_index: str | None = None,
+    _reseed_depth: int = 0,
 ) -> None:
     """Detect a mechanically jammed guest and reseed the solute from a neighbour.
 
@@ -350,7 +490,13 @@ def _unjam(
         f"[{window_dir.name}] {reason} — reseeding solute from a neighbouring window"
     )
     _reseed_from_neighbors(
-        cfg, sim, window_dir, reason=reason, base_positions_nm=base_positions_nm
+        cfg,
+        sim,
+        window_dir,
+        reason=reason,
+        base_positions_nm=base_positions_nm,
+        gpu_index=gpu_index,
+        _reseed_depth=_reseed_depth,
     )
 
 
@@ -426,76 +572,104 @@ def _write_pdb(sim: app.Simulation, state, path: Path) -> None:
     atomic_write_text(path, buf.getvalue())
 
 
-def _run_minimize_and_equil(cfg: Config, window_dir: Path, gpu_index: str) -> None:
+def _run_minimize_and_equil(
+    cfg: Config,
+    window_dir: Path,
+    gpu_index: str,
+    *,
+    _reseed_depth: int = 0,
+    _lock_held: bool = False,
+) -> None:
     if (window_dir / "equilibration.rst").exists():
         return
-    temp = float(cfg.temperature_K) * unit.kelvin
-    sim = _window_simulation(cfg, window_dir, "system.pdb", 0.002, gpu_index)
-    if sim.system.usesPeriodicBoundaryConditions():
-        _check_box(
+    lock_cm = (
+        contextlib.nullcontext(True)
+        if _lock_held
+        else _window_equil_lock(window_dir, blocking=True)
+    )
+    with lock_cm:
+        if (window_dir / "equilibration.rst").exists():
+            return
+        temp = float(cfg.temperature_K) * unit.kelvin
+        sim = _window_simulation(cfg, window_dir, "system.pdb", 0.002, gpu_index)
+        if sim.system.usesPeriodicBoundaryConditions():
+            _check_box(
+                cfg,
+                window_dir,
+                sim.context.getState().getPeriodicBoxVectors(),
+                fresh=not window_dir.name.startswith("a"),
+            )
+
+        init_pos_nm = np.asarray(
+            sim.context.getState(getPositions=True)
+            .getPositions(asNumpy=True)
+            .value_in_unit(unit.nanometer),
+            dtype=float,
+        )
+        try:
+            _minimize_with_clash_recovery(sim, window_dir)
+        except MinimizationError as exc:
+            logger.warning(
+                f"[{window_dir.name}] initial minimization failed ({exc}); "
+                f"searching neighbouring windows for clean coordinates"
+            )
+            _reseed_from_neighbors(
+                cfg,
+                sim,
+                window_dir,
+                reason=str(exc),
+                base_positions_nm=init_pos_nm,
+                gpu_index=gpu_index,
+                _reseed_depth=_reseed_depth,
+            )
+        _unjam(
             cfg,
+            sim,
             window_dir,
-            sim.context.getState().getPeriodicBoxVectors(),
-            fresh=not window_dir.name.startswith("a"),
+            base_positions_nm=init_pos_nm,
+            gpu_index=gpu_index,
+            _reseed_depth=_reseed_depth,
+        )
+        _write_pdb(
+            sim, sim.context.getState(getPositions=True), window_dir / "minimized.pdb"
         )
 
-    init_pos_nm = np.asarray(
-        sim.context.getState(getPositions=True)
-        .getPositions(asNumpy=True)
-        .value_in_unit(unit.nanometer),
-        dtype=float,
-    )
-    try:
-        _minimize_with_clash_recovery(sim, window_dir)
-    except MinimizationError as exc:
-        logger.warning(
-            f"[{window_dir.name}] initial minimization failed ({exc}); "
-            f"searching neighbouring windows for clean coordinates"
+        sim.context.setVelocitiesToTemperature(temp)
+        sim.reporters.append(
+            app.StateDataReporter(
+                str(window_dir / "equilibration.log"),
+                5000,
+                step=True,
+                kineticEnergy=True,
+                potentialEnergy=True,
+                totalEnergy=True,
+                temperature=True,
+            )
         )
-        _reseed_from_neighbors(
-            cfg, sim, window_dir, reason=str(exc), base_positions_nm=init_pos_nm
-        )
-    _unjam(cfg, sim, window_dir, base_positions_nm=init_pos_nm)
-    _write_pdb(
-        sim, sim.context.getState(getPositions=True), window_dir / "minimized.pdb"
-    )
+        # Default 500 ps at 2 fs — matches the paprika reference's per-window
+        # equilibration (100 ps was too short for the αCD to relax).
+        sim.step(int(round(float(cfg.window_equil_ps) / 0.002)))
 
-    sim.context.setVelocitiesToTemperature(temp)
-    sim.reporters.append(
-        app.StateDataReporter(
-            str(window_dir / "equilibration.log"),
-            5000,
-            step=True,
-            kineticEnergy=True,
-            potentialEnergy=True,
-            totalEnergy=True,
-            temperature=True,
+        # Unwrapped positions: restraint forces are non-periodic, and the
+        # host–guest distance check must not see molecules split by the box.
+        state = sim.context.getState(
+            getPositions=True, getVelocities=True, enforcePeriodicBox=False
         )
-    )
-    # Default 500 ps at 2 fs — matches the paprika reference's per-window
-    # equilibration (100 ps was too short for the αCD to relax).
-    sim.step(int(round(float(cfg.window_equil_ps) / 0.002)))
-
-    # Unwrapped positions: restraint forces are non-periodic, and the
-    # host–guest distance check must not see molecules split by the box.
-    state = sim.context.getState(
-        getPositions=True, getVelocities=True, enforcePeriodicBox=False
-    )
-    d_post = _host_guest_min_dist(
-        cfg,
-        np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)),
-        sim.topology,
-    )
-    if d_post < JAM_MIN_DIST_NM:
-        raise RuntimeError(
-            f"[{window_dir.name}] guest jammed after equilibration "
-            f"(host–guest min {d_post * 10:.2f} Å) — refusing to write "
-            f"equilibration.rst; production would sample a wall-threaded pose"
+        d_post = _host_guest_min_dist(
+            cfg,
+            np.asarray(state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)),
+            sim.topology,
         )
-    _write_pdb(sim, state, window_dir / "equilibration.pdb")
-    atomic_write_text(
-        window_dir / "equilibration.rst", openmm.XmlSerializer.serialize(state)
-    )
+        if d_post < JAM_MIN_DIST_NM:
+            raise RuntimeError(
+                f"[{window_dir.name}] guest jammed after equilibration "
+                f"(host–guest min {d_post * 10:.2f} Å) — refusing to write "
+                f"equilibration.rst; production would sample a wall-threaded pose"
+            )
+        _write_pdb(sim, state, window_dir / "equilibration.pdb")
+        atomic_write_text(
+            window_dir / "equilibration.rst", openmm.XmlSerializer.serialize(state)
+        )
 
 
 CHECKPOINT = "production.chk"  # JSON: {"frames": N, "state": <State XML>}
@@ -861,7 +1035,34 @@ def stage_run(cfg: Config, args) -> None:
         )
         return
     logger.info(f"dispatching {len(jobs)} (tag, window) jobs")
-    run_window_pool(cfg, jobs, log_dir=P.root / "logs")
+    pending_jobs = list(jobs)
+    for run_pass in range(1, 4):
+        try:
+            run_window_pool(cfg, pending_jobs, log_dir=P.root / "logs")
+            break
+        except JobsFailed as exc:
+            failed_keys = {tuple(lbl.split("/", 1)) for lbl, _, _ in exc.failed}
+            retryable = [
+                j
+                for j in pending_jobs
+                if (j[0], j[1]) in failed_keys
+                and not (P.tag(j[0]).windows_dir / j[1] / "equilibration.rst").exists()
+            ]
+            if (
+                run_pass < 3
+                and retryable
+                and len(failed_keys) < len(pending_jobs)
+                and len(retryable) == len(failed_keys)
+            ):
+                logger.warning(
+                    f"run pass {run_pass}: {len(retryable)}/{len(pending_jobs)} "
+                    f"window(s) failed before equilibration completed — retrying "
+                    f"with newly equilibrated neighbours on disk: "
+                    f"{[f'{j[0]}/{j[1]}' for j in retryable]}"
+                )
+                pending_jobs = retryable
+                continue
+            raise
 
 
 def _stage_run_remd(cfg: Config, args) -> None:
@@ -905,11 +1106,27 @@ def _stage_run_remd(cfg: Config, args) -> None:
     bad_tags = set()
     if eq_jobs:
         logger.info(f"REMD: equilibrating {len(eq_jobs)} ladder window(s)")
-        try:
-            run_equil_pool(cfg, eq_jobs, log_dir)
-        except JobsFailed as exc:
-            failed += exc.failed
-            bad_tags = {lbl.split("/")[0] for lbl, _, _ in exc.failed}
+        pending_eq = list(eq_jobs)
+        for eq_pass in range(1, 4):
+            try:
+                run_equil_pool(cfg, pending_eq, log_dir)
+                break
+            except JobsFailed as exc:
+                failed_pairs = [tuple(lbl.split("/", 1)) for lbl, _, _ in exc.failed]
+                # Retry if at least one window succeeded in this pass, so newly
+                # equilibrated neighbours are now on disk as clean reseed donors.
+                if eq_pass < 3 and 0 < len(failed_pairs) < len(pending_eq):
+                    logger.warning(
+                        f"REMD equil pass {eq_pass}: {len(failed_pairs)}/"
+                        f"{len(pending_eq)} window(s) failed — retrying with "
+                        f"newly equilibrated neighbours on disk: "
+                        f"{[f'{t}/{w}' for t, w in failed_pairs]}"
+                    )
+                    pending_eq = failed_pairs
+                    continue
+                failed += exc.failed
+                bad_tags = {lbl.split("/")[0] for lbl, _, _ in exc.failed}
+                break
     for tag in args.tags:
         if tag in bad_tags:
             logger.error(f"[{tag}] REMD skipped: ladder equilibration failed")

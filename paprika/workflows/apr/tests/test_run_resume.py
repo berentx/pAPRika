@@ -502,3 +502,191 @@ def test_reseed_from_neighbors_prefers_equil_then_initial(tmp_path):
         run._reseed_from_neighbors(
             cfg, sim1, p001, reason="test failure", base_positions_nm=base_pos
         )
+
+
+def test_reseed_from_neighbors_on_demand_and_lock(tmp_path):
+    """When no clean on-disk donor exists, _reseed_from_neighbors equilibrates
+    the nearest idle neighbour on demand (skipping locked in-flight neighbours)
+    and transplants its fresh equilibration.rst solute pose."""
+    import openmm.app as app
+
+    from paprika.workflows.apr.config import Config
+    from paprika.workflows.common.engine import MinimizationError
+
+    top = app.Topology()
+    ch = top.addChain()
+    r_h = top.addResidue("MOL", ch)
+    top.addAtom("C1", app.element.carbon, r_h)
+    r_g = top.addResidue("CHL", ch)
+    top.addAtom("C2", app.element.carbon, r_g)
+    r_w = top.addResidue("HOH", ch)
+    top.addAtom("O", app.element.oxygen, r_w)
+
+    def make_sys():
+        s = openmm.System()
+        for m in (12.0, 12.0, 16.0):
+            s.addParticle(m)
+        f = openmm.CustomExternalForce("10*(x^2 + y^2 + z^2)")
+        for i in range(3):
+            f.addParticle(i, [])
+        s.addForce(f)
+        return s
+
+    win_root = tmp_path / "windows"
+    p000 = win_root / "p000"
+    p001 = win_root / "p001"
+    for d in (p000, p001):
+        d.mkdir(parents=True)
+        (d / "system.xml").write_text(openmm.XmlSerializer.serialize(make_sys()))
+        # Jammed initial system.pdb (host-guest dist = 0.05 nm < 0.25 nm)
+        with open(d / "system.pdb", "w") as f:
+            app.PDBFile.writeFile(
+                top,
+                [
+                    openmm.Vec3(0.0, 0.0, 0.0),
+                    openmm.Vec3(0.0, 0.0, 0.05),
+                    openmm.Vec3(1.0, 1.0, 1.0),
+                ]
+                * unit.nanometer,
+                f,
+            )
+
+    cfg = Config(h1="C1", h2="C1", h3="C1", host_resname="MOL", guest_resname="CHL")
+    sim1 = app.Simulation(
+        top,
+        make_sys(),
+        openmm.VerletIntegrator(0.001 * unit.picoseconds),
+        openmm.Platform.getPlatformByName("Reference"),
+    )
+    base_pos = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.05], [0.3, 0.4, 0.5]])
+    sim1.context.setPositions(base_pos * unit.nanometer)
+
+    equil_calls = []
+
+    def fake_equil(_cfg, cand_dir, _gpu, *, _reseed_depth=0, _lock_held=False):
+        equil_calls.append((cand_dir.name, _reseed_depth, _lock_held))
+        s = app.Simulation(
+            top,
+            make_sys(),
+            openmm.VerletIntegrator(0.001 * unit.picoseconds),
+            openmm.Platform.getPlatformByName("Reference"),
+        )
+        s.context.setPositions(
+            [
+                openmm.Vec3(0.0, 0.0, 0.0),
+                openmm.Vec3(0.0, 0.0, 0.55),
+                openmm.Vec3(2.0, 2.0, 2.0),
+            ]
+            * unit.nanometer
+        )
+        (cand_dir / "equilibration.rst").write_text(
+            openmm.XmlSerializer.serialize(s.context.getState(getPositions=True))
+        )
+
+    orig_equil = run._run_minimize_and_equil
+    orig_min = run._minimize_with_clash_recovery
+    try:
+        run._run_minimize_and_equil = fake_equil
+        run._minimize_with_clash_recovery = lambda _s, _d: None
+
+        # 1) When p000 is locked by another worker, skip inline equil without racing
+        with run._window_equil_lock(p000, blocking=True) as locked:
+            assert locked
+            with pytest.raises(MinimizationError, match="none available"):
+                run._reseed_from_neighbors(
+                    cfg,
+                    sim1,
+                    p001,
+                    reason="test jam",
+                    base_positions_nm=base_pos,
+                    gpu_index="0",
+                )
+        assert equil_calls == []
+
+        # 2) Once p000 is idle/unlocked, equilibrate it on demand and transplant solute
+        run._reseed_from_neighbors(
+            cfg,
+            sim1,
+            p001,
+            reason="test jam",
+            base_positions_nm=base_pos,
+            gpu_index="0",
+        )
+        assert equil_calls == [("p000", 1, True)]
+        pos_after = (
+            sim1.context.getState(getPositions=True)
+            .getPositions(asNumpy=True)
+            .value_in_unit(unit.nanometer)
+        )
+        assert pos_after[1][2] == pytest.approx(0.55, abs=1e-4)
+        assert pos_after[2][0] == pytest.approx(0.3, abs=1e-4)
+    finally:
+        run._run_minimize_and_equil = orig_equil
+        run._minimize_with_clash_recovery = orig_min
+
+
+def test_stage_run_remd_retries_failed_equil_windows(tmp_path, monkeypatch):
+    """_stage_run_remd retries failed equil windows once newly equilibrated
+    neighbours exist on disk, and stops immediately if zero windows progressed."""
+    import types
+
+    from paprika.workflows.apr import remd as remd_mod
+    from paprika.workflows.apr.config import Config
+    from paprika.workflows.apr.dispatch import JobsFailed
+
+    win_dir = tmp_path / "ud" / "windows"
+    for w in ("p020", "p021", "p022"):
+        d = win_dir / w
+        d.mkdir(parents=True)
+        (d / "system.xml").write_text("<System/>")
+    (tmp_path / "ud" / "pull.done").write_text("ok")
+
+    monkeypatch.chdir(tmp_path)
+    cfg = Config(
+        h1="C1",
+        h2="C1",
+        h3="C1",
+        tags=["ud"],
+        remd=True,
+        shared_topology=True,
+        host_conformational=False,
+    )
+    args = types.SimpleNamespace(tags=["ud"], window="all", ns=None)
+
+    monkeypatch.setattr(run, "_seeding_mode", lambda _T: "shared")
+    monkeypatch.setattr(remd_mod, "ladder_windows", lambda _c, _t: ["p020", "p021", "p022"])
+    remd_called = []
+    monkeypatch.setattr(
+        remd_mod, "run_tag_remd", lambda _c, tag, **_kw: remd_called.append(tag)
+    )
+
+    pool_calls = []
+
+    def fake_equil_pool(_cfg, jobs, _log_dir):
+        pool_calls.append(list(jobs))
+        if len(pool_calls) == 1:
+            raise JobsFailed("1 failed", [("ud/p021", 1, "equil_ud_p021.log")])
+
+    monkeypatch.setattr(run, "run_equil_pool", fake_equil_pool)
+    run._stage_run_remd(cfg, args)
+    assert pool_calls == [
+        [("ud", "p020"), ("ud", "p021"), ("ud", "p022")],
+        [("ud", "p021")],
+    ]
+    assert remd_called == ["ud"]
+
+    # If ALL windows fail in pass 1 (no progress), do not retry blindly
+    pool_calls.clear()
+    remd_called.clear()
+
+    def all_fail(_cfg, jobs, _log_dir):
+        pool_calls.append(list(jobs))
+        raise JobsFailed(
+            "all failed", [(f"{t}/{w}", 1, "log") for t, w in jobs]
+        )
+
+    monkeypatch.setattr(run, "run_equil_pool", all_fail)
+    with pytest.raises(JobsFailed):
+        run._stage_run_remd(cfg, args)
+    assert len(pool_calls) == 1
+    assert remd_called == []
