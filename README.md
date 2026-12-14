@@ -860,7 +860,7 @@ python -m paprika.workflows.apr.cli analysis
 
 ## Fovus Cloud Workflow (`fovus`)
 
-Requires the Fovus v2 CLI (`fovus >= 2.0`, e.g. in the `paprika` conda environment). Jobs run inside `sunhwan/beren-paprika-remd:latest` (built from `Dockerfile` with `nv-openmm-plugin` + `cuda-compat-13-4`) using the `Beren APR REMD GPU` benchmarking profile and in-container NVIDIA MPS (`MPS_PER_GPU=auto`).
+Requires the Fovus v2 CLI (`fovus >= 2.0`, e.g. in the `paprika` conda environment). Jobs run inside `sunhwan/beren-paprika-remd:20261214-b9b8bf8` (built from `Dockerfile` with `nv-openmm-plugin` + `cuda-compat-13-4`). Fovus loads it from the `docker save` tar `/fovus-storage/files/images/beren-paprika-remd/beren-paprika-remd_20261214-b9b8bf8.tar` in private Fovus Storage, so jobs need no public registry, no `docker login`, and avoid Docker Hub pull limits. `--image` sets the tag `run.sh` runs, and `--image-path` sets the Fovus `imagePath` (a `/fovus-storage/...tar` or registry reference). To publish a new image: build from a clean commit (`docker build -t sunhwan/beren-paprika-remd:<tag> .`), save (`docker save sunhwan/beren-paprika-remd:<tag> -o beren-paprika-remd_<tag>.tar`), upload (`fovus -s storage upload beren-paprika-remd_<tag>.tar images/beren-paprika-remd/`), then point `--image` and `--image-path` at it (using the `Beren APR REMD GPU` benchmarking profile and in-container NVIDIA MPS, `MPS_PER_GPU=auto`).
 
 ### Stage and submit (spot/preemptible by default)
 

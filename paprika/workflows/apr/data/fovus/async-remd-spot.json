@@ -3,7 +3,7 @@
     "containerized": {
       "container": "Docker",
       "version": "20.10.18",
-      "imagePath": "sunhwan/beren-paprika-remd:latest"
+      "imagePath": "/fovus-storage/files/images/beren-paprika-remd/beren-paprika-remd_20261214-b9b8bf8.tar"
     }
   },
   "constraints": {

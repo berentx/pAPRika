@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE="${IMAGE:-sunhwan/beren-paprika-remd:latest}"
+IMAGE="${IMAGE:-sunhwan/beren-paprika-remd:20261214-b9b8bf8}"
 MPS_PER_GPU="${MPS_PER_GPU:-auto}"
 LAST_JOB_TASK="${LAST_JOB_TASK:-}"
 APR_RUN_ARGS="${APR_RUN_ARGS:-}"
 
-# Uncomment if pulling from a private registry on the Fovus node:
-# docker login --username "$DOCKER_USER" --password "$DOCKER_PASS"
+# Fovus loads IMAGE from the docker-save tar named by imagePath in fovus_config.json
+# (/fovus-storage/files/images/...), so no registry pull or docker login is needed here.
 
 # Cloud-to-cloud continuation from a completed Fovus job (--last-job-id):
 # restore previous outputs from /fovus-last-job/<task> once, without overwriting

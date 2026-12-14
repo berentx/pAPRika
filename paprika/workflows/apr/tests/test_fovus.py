@@ -15,6 +15,7 @@ from paprika.workflows.apr.cli import main as cli_main
 from paprika.workflows.apr.config import Config, ConfigError
 from paprika.workflows.apr.fovus import (
     DEFAULT_IMAGE,
+    DEFAULT_IMAGE_PATH,
     DEFAULT_PROFILE,
     LIGHT_DOWNLOAD_PATTERNS,
     META_JSON,
@@ -90,7 +91,7 @@ def _make_project(
 
 def test_render_job_config_spot_and_ondemand():
     spot = render_job_config(spot=True)
-    assert spot["environment"]["containerized"]["imagePath"] == DEFAULT_IMAGE
+    assert spot["environment"]["containerized"]["imagePath"] == DEFAULT_IMAGE_PATH
     jc = spot["constraints"]["jobConstraints"]
     assert jc["benchmarkingProfileName"] == DEFAULT_PROFILE
     assert jc["allowPreemptible"] is True
@@ -395,3 +396,16 @@ def test_extend_job_phase_and_window_continuation(tmp_path):
         extend_job(prev, tmp_path / "ext_err1")
     with pytest.raises(FovusError, match="unknown task"):
         extend_job(prev, tmp_path / "ext_err2", tasks=["nope"], ns_pull=10.0)
+
+
+def test_resolve_image_path_defaults_to_storage_tar():
+    from paprika.workflows.apr.fovus import resolve_image_path
+
+    assert DEFAULT_IMAGE_PATH.startswith("/fovus-storage/") and DEFAULT_IMAGE_PATH.endswith(".tar")
+    assert resolve_image_path(DEFAULT_IMAGE) == DEFAULT_IMAGE_PATH
+    assert resolve_image_path("me/custom:v1") == "me/custom:v1"
+    assert resolve_image_path("me/custom:v1", "/fovus-storage/files/images/x.tar") == (
+        "/fovus-storage/files/images/x.tar"
+    )
+    script = render_run_script()
+    assert f'IMAGE="${{IMAGE:-{DEFAULT_IMAGE}}}"' in script

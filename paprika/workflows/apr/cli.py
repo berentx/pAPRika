@@ -13,6 +13,7 @@ from .config import TAGS, Config, ConfigError, load_config
 from .dispatch import JobsFailed
 from .fovus import (
     DEFAULT_IMAGE,
+    DEFAULT_IMAGE_PATH,
     DEFAULT_MPS_PER_GPU,
     DEFAULT_PRIORITY_RATIO,
     DEFAULT_PROFILE,
@@ -207,7 +208,13 @@ def main(argv=None):
     p_fprep.add_argument(
         "--image",
         default=DEFAULT_IMAGE,
-        help=f"Docker image path (default: {DEFAULT_IMAGE})",
+        help=f"Docker image run by run.sh (default: {DEFAULT_IMAGE})",
+    )
+    p_fprep.add_argument(
+        "--image-path",
+        default=None,
+        help="Fovus imagePath: registry reference or /fovus-storage/...tar "
+        f"(default: {DEFAULT_IMAGE_PATH} for the default image, else --image)",
     )
     p_fprep.add_argument(
         "--profile",
@@ -366,6 +373,7 @@ def main(argv=None):
         help="use on-demand (non-preemptible) config",
     )
     p_fext.add_argument("--image", default=DEFAULT_IMAGE)
+    p_fext.add_argument("--image-path", default=None)
     p_fext.add_argument("--profile", default=DEFAULT_PROFILE)
     p_fext.add_argument("--walltime", type=int, default=DEFAULT_WALLTIME_HOURS)
     p_fext.add_argument("--priority-ratio", default=DEFAULT_PRIORITY_RATIO)
@@ -468,6 +476,7 @@ def _cmd_fovus(args) -> None:
             args.output,
             spot=args.spot,
             image=args.image,
+            image_path=args.image_path,
             profile=args.profile,
             walltime_hours=args.walltime,
             priority_ratio=args.priority_ratio,
@@ -507,6 +516,7 @@ def _cmd_fovus(args) -> None:
             tag=args.tag,
             spot=args.spot,
             image=args.image,
+            image_path=args.image_path,
             profile=args.profile,
             walltime_hours=args.walltime,
             priority_ratio=args.priority_ratio,

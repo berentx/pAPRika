@@ -39,7 +39,15 @@ SPOT_TEMPLATE = FOVUS_DATA_DIR / "async-remd-spot.json"
 ONDEMAND_TEMPLATE = FOVUS_DATA_DIR / "async-remd-on-demand.json"
 RUN_SCRIPT_TEMPLATE = FOVUS_DATA_DIR / "run.sh"
 
-DEFAULT_IMAGE = "sunhwan/beren-paprika-remd:latest"
+# Fovus loads the image from a `docker save` tar in Fovus Storage (no registry pull, no
+# credentials, no Docker Hub per-IP pull limits; see
+# https://help.fovus.co/docs/job/advanced/docker-image-sources). DEFAULT_IMAGE is the tag
+# inside that tar, which run.sh passes to `docker run`.
+DEFAULT_IMAGE = "sunhwan/beren-paprika-remd:20261214-b9b8bf8"
+DEFAULT_IMAGE_PATH = (
+    "/fovus-storage/files/images/beren-paprika-remd/"
+    "beren-paprika-remd_20261214-b9b8bf8.tar"
+)
 DEFAULT_PROFILE = "Beren APR REMD GPU"
 DEFAULT_WALLTIME_HOURS = 72
 DEFAULT_PRIORITY_RATIO = "0.5/0.5"
@@ -97,6 +105,18 @@ def _validate_mps_per_gpu(value: Union[str, int]) -> str:
             f"mps_per_gpu must be 'auto' or a positive integer (got {value!r})"
         )
     return str(n)
+
+
+def resolve_image_path(image: str, image_path: Optional[str] = None) -> str:
+    """Return the Fovus ``imagePath`` for a job.
+
+    An explicit ``image_path`` (registry reference or ``/fovus-storage/...tar``) wins.
+    Otherwise the default image uses the tar in Fovus Storage, and any other ``image``
+    is pulled from its registry under the same reference.
+    """
+    if image_path:
+        return str(image_path)
+    return DEFAULT_IMAGE_PATH if str(image) == DEFAULT_IMAGE else str(image)
 
 
 def render_job_config(
@@ -234,6 +254,7 @@ def prepare_job(
     *,
     spot: bool = True,
     image: str = DEFAULT_IMAGE,
+    image_path: Optional[str] = None,
     profile: str = DEFAULT_PROFILE,
     walltime_hours: int = DEFAULT_WALLTIME_HOURS,
     priority_ratio: str = DEFAULT_PRIORITY_RATIO,
@@ -257,7 +278,11 @@ def prepare_job(
     spot
         Use the spot/preemptible resumable template (True) or on-demand (False).
     image
-        Docker image path written to both ``fovus_config.json`` and ``run.sh``.
+        Docker image reference that ``run.sh`` runs (``docker run <image>``).
+    image_path
+        Fovus ``imagePath`` written to ``fovus_config.json``: a registry reference or a
+        ``/fovus-storage/...tar`` file. Default: the Fovus Storage tar for the default
+        image, else ``image`` itself (pulled from its registry).
     profile
         Fovus benchmarking profile name.
     walltime_hours
@@ -301,7 +326,7 @@ def prepare_job(
     # Validate all templates, task names, configs, and inputs BEFORE touching out_dir.
     job_cfg = render_job_config(
         spot=spot,
-        image=image,
+        image=resolve_image_path(image, image_path),
         profile=profile,
         walltime_hours=walltime_hours,
         priority_ratio=priority_ratio,
@@ -428,6 +453,7 @@ def extend_job(
     tag: Optional[str] = None,
     spot: bool = True,
     image: str = DEFAULT_IMAGE,
+    image_path: Optional[str] = None,
     profile: str = DEFAULT_PROFILE,
     walltime_hours: int = DEFAULT_WALLTIME_HOURS,
     priority_ratio: str = DEFAULT_PRIORITY_RATIO,
@@ -517,7 +543,7 @@ def extend_job(
 
     job_cfg = render_job_config(
         spot=spot,
-        image=image,
+        image=resolve_image_path(image, image_path),
         profile=profile,
         walltime_hours=walltime_hours,
         priority_ratio=priority_ratio,
