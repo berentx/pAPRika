@@ -211,6 +211,10 @@ def _copy_inputs_and_rewrite(cfg: Config, task_dir: Path) -> dict:
     """Copy all input files referenced by ``cfg`` into ``task_dir`` and return
     a portable YAML-ready config dict with relative filenames."""
     data = {k: v for k, v in cfg.to_dict().items() if k not in INTERNAL_FIELDS}
+    # Omit default-false pool_release so staged configs remain compatible with
+    # container images built prior to pool_release support (e.g., b9b8bf8).
+    if not data.get("pool_release"):
+        data.pop("pool_release", None)
     used_names: dict[str, Path] = {}
 
     for field in INPUT_FIELDS:
