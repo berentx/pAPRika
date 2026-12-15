@@ -271,6 +271,11 @@ class Config:
     # paired tags whose G1 anchors differ (e.g. uu/ud attach).
     share_phases: dict = field(default_factory=dict)
 
+    # Pool orientation-independent release free energies across tags during
+    # analysis (inverse-variance weighted mean with empirical between-tag SEM
+    # inflation). Ignored when release is already shared via share_phases.
+    pool_release: bool = False
+
     # Optional attach-phase guest wall restraint. When `wall_enabled`, an
     # upper-walls (host_COM ↔ G1) distance restraint is applied during ALL
     # attach windows at constant full force (NOT λ-scaled), and not at all

@@ -46,6 +46,9 @@ exclude_flagged_tags: false
 # Reuse one tag's attach/release results for another: {phase: {consumer: source}}.
 # Only allowed when the restraints that change in that phase are identical.
 share_phases: {}
+# Pool orientation-independent release free energies across tags in analysis
+# (inverse-variance mean with between-tag empirical SEM inflation).
+pool_release: false
 
 # --- APR windows --------------------------------------------------------------
 # Equal-variance / thermodynamic-length defaults (from 43-run AsyncRE+REST2

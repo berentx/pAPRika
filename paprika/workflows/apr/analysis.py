@@ -543,6 +543,72 @@ def _apply_phase_sharing(
     return shared_applied
 
 
+def pool_release_across_tags(per_tag: dict[str, dict]) -> dict | None:
+    """Pool orientation-independent release free energies across tags.
+
+    Host conformational release targets are fixed constants independent of
+    guest binding pose once the guest is in bulk. When multiple orientations
+    each run their own release phase, pooling eliminates spurious orientation-
+    to-orientation release offsets while preserving realistic uncertainty:
+
+      - Pooled mean: inverse-variance weighted average across tags.
+      - Pooled SEM:  max(sem_ivw, sqrt(s^2_between / k)), so disagreements
+        between orientations (e.g., slow host-ring relaxation) inflate the
+        release error bar instead of being hidden.
+
+    Mutates each tag's fe_release / sem_release / fe_bind / sem in place and
+    returns a metadata dict (or None if fewer than 2 tags have release data).
+    """
+    eligible = [
+        t for t, r in per_tag.items()
+        if r.get("fe_release") is not None and r.get("sem_release") is not None
+    ]
+    if len(eligible) < 2:
+        return None
+
+    vals = np.array([float(per_tag[t]["fe_release"]) for t in eligible], dtype=float)
+    sems = np.array([max(float(per_tag[t]["sem_release"]), 1e-6) for t in eligible], dtype=float)
+    w = 1.0 / (sems ** 2)
+    fe_pool = float(np.sum(w * vals) / np.sum(w))
+    sem_ivw = float(1.0 / np.sqrt(np.sum(w)))
+    # Empirical between-orientation SEM: sqrt(sample_var / k) (= |delta|/2 for k=2)
+    sem_emp = float(np.std(vals, ddof=1) / np.sqrt(len(eligible)))
+    sem_pool = max(sem_ivw, sem_emp)
+
+    raw_snapshot = {
+        t: {"fe_release": float(per_tag[t]["fe_release"]), "sem_release": float(per_tag[t]["sem_release"])}
+        for t in eligible
+    }
+    for t in eligible:
+        r = per_tag[t]
+        r["fe_release"] = fe_pool
+        r["sem_release"] = sem_pool
+        r["fe_bind"] = float(
+            r["fe_attach"]
+            + r["fe_pull"]
+            + r["fe_release"]
+            + r["fe_ref"]
+            + r.get("fe_rest2", 0.0)
+        )
+        r["sem"] = float(
+            np.sqrt(
+                r["sem_attach"] ** 2
+                + r["sem_pull"] ** 2
+                + r["sem_release"] ** 2
+                + r.get("sem_rest2", 0.0) ** 2
+            )
+        )
+
+    return {
+        "tags": eligible,
+        "fe_release": fe_pool,
+        "sem_release": sem_pool,
+        "sem_ivw": sem_ivw,
+        "sem_empirical": sem_emp,
+        "per_tag_raw": raw_snapshot,
+    }
+
+
 def _flag_suspicious_tags(
     per_tag: dict[str, dict], pull_threshold: float = -1.0
 ) -> dict[str, str]:
@@ -587,6 +653,8 @@ def _orientation_averaged(
     seed: int = 42,
     n_mc: int = 10000,
     flagged: dict[str, str] | None = None,
+    shared_phases: dict[str, dict[str, str]] | None = None,
+    pooled_release: dict | None = None,
 ) -> dict:
     """Combine per-tag ΔG values with pose-sum / path-average Boltzmann formula.
 
@@ -599,6 +667,11 @@ def _orientation_averaged(
 
     i.e. average (1/n_paths) over paths within each pose to remove path
     degeneracy, then sum across distinct poses to add their Boltzmann weights.
+
+    When `shared_phases` or `pooled_release` is supplied, shared phases are
+    drawn ONCE per Monte Carlo sample (100% correlated across tags sharing
+    that phase) so shared-phase uncertainty is propagated faithfully rather
+    than artificially reduced by independent draws.
 
     If `flagged` is provided those tags are excluded; a pose with all paths
     flagged contributes nothing to the sum.
@@ -633,7 +706,42 @@ def _orientation_averaged(
         return empty
 
     rng = np.random.default_rng(seed=seed)
-    samples = rng.normal(loc=fes[None, :], scale=sems[None, :], size=(n_mc, len(kept)))
+
+    # Determine if any phase is shared/pooled across kept tags and per-phase
+    # SEMs are available for covariance-aware Monte Carlo propagation.
+    has_shared = bool(shared_phases) or bool(pooled_release)
+    has_phase_sems = all(
+        "sem_release" in per_tag[t] and "sem_attach" in per_tag[t] and "sem_pull" in per_tag[t]
+        for t in kept
+    )
+    if has_shared and has_phase_sems:
+        # Build canonical source key per (tag, phase): identical key => one shared MC draw.
+        pooled_tags = set((pooled_release or {}).get("tags", []))
+        shared_applied = shared_phases or {}
+        phase_keys = ("attach", "pull", "release", "rest2")
+        draw_cache: dict[tuple[str, str], np.ndarray] = {}
+        samples = np.zeros((n_mc, len(kept)), dtype=float)
+        for j, t in enumerate(kept):
+            r = per_tag[t]
+            total = np.full(n_mc, float(r.get("fe_ref", 0.0)), dtype=float)
+            for ph in phase_keys:
+                fe_v = float(r.get(f"fe_{ph}", 0.0))
+                sem_v = float(r.get(f"sem_{ph}", 0.0))
+                if ph == "release" and t in pooled_tags:
+                    src = "__pooled__"
+                else:
+                    src = shared_applied.get(t, {}).get(ph, t)
+                key = (ph, src)
+                if key not in draw_cache:
+                    draw_cache[key] = (
+                        rng.normal(loc=fe_v, scale=sem_v, size=n_mc)
+                        if sem_v > 0.0
+                        else np.full(n_mc, fe_v, dtype=float)
+                    )
+                total += draw_cache[key]
+            samples[:, j] = total
+    else:
+        samples = rng.normal(loc=fes[None, :], scale=sems[None, :], size=(n_mc, len(kept)))
 
     # Numerically stable: shift by per-draw global max before summing
     z = -samples / kT  # (n_mc, n_kept)
@@ -662,6 +770,41 @@ def _orientation_averaged(
         "kT_kcal_mol": kT,
         "n_mc_samples": n_mc,
         "pose_groups": {k: [kept[i] for i in v] for k, v in pose_groups.items()},
+    }
+
+
+def combine_separate_tasks(
+    tag_results: dict[str, dict],
+    temperature_K: float = 300.0,
+    pool_release: bool = True,
+    seed: int = 42,
+    n_mc: int = 10000,
+    exclude_flagged: bool = False,
+) -> dict:
+    """Combine independent per-orientation task dicts (e.g., separate Fovus tasks).
+
+    Expects `tag_results` keyed by tag name (distinct first letter per pose,
+    e.g., `{'ud': ..., 'dd': ...}`), where each value is an `analysis.json`
+    `per_tag` entry containing `fe_attach`, `sem_attach`, `fe_pull`, `sem_pull`,
+    `fe_release`, `sem_release`, `fe_ref`, and optional `fe_rest2`/`sem_rest2`.
+    """
+    per_tag = {t: dict(v) for t, v in tag_results.items()}
+    pooled_release = pool_release_across_tags(per_tag) if pool_release else None
+    flagged = _flag_suspicious_tags(per_tag)
+    excluded = flagged if exclude_flagged else {}
+    combined = _orientation_averaged(
+        per_tag,
+        temperature_K,
+        seed=seed,
+        n_mc=n_mc,
+        flagged=excluded,
+        pooled_release=pooled_release,
+    )
+    return {
+        "per_tag": per_tag,
+        "pooled_release": pooled_release,
+        "flagged_tags": flagged,
+        "combined": combined,
     }
 
 
@@ -834,6 +977,18 @@ def stage_analysis(cfg: Config, args) -> None:
         for phase, source in m.items():
             logger.info(f"[{consumer}] {phase} substituted from {source}")
 
+    # Optional release pooling when orientations ran independent release phases
+    release_already_shared = any("release" in m for m in shared_applied.values())
+    pooled_release = None
+    if getattr(cfg, "pool_release", False) and not release_already_shared:
+        pooled_release = pool_release_across_tags(per_tag)
+        if pooled_release:
+            logger.info(
+                f"Pooled release across {pooled_release['tags']}: "
+                f"{pooled_release['fe_release']:+.2f} ± {pooled_release['sem_release']:.2f} kcal/mol "
+                f"(ivw={pooled_release['sem_ivw']:.2f}, emp={pooled_release['sem_empirical']:.2f})"
+            )
+
     flagged = _flag_suspicious_tags(per_tag)
     for tag, reason in flagged.items():
         logger.warning(f"[{tag}] flagged as suspicious binding mode — {reason}")
@@ -850,7 +1005,12 @@ def stage_analysis(cfg: Config, args) -> None:
     combined = None
     if len(per_tag) >= 2:
         combined = _orientation_averaged(
-            per_tag, cfg.temperature_K, seed=int(cfg.analysis_seed), flagged=excluded
+            per_tag,
+            cfg.temperature_K,
+            seed=int(cfg.analysis_seed),
+            flagged=excluded,
+            shared_phases=shared_applied,
+            pooled_release=pooled_release,
         )
 
     out_json = P.root / "analysis.json"
@@ -868,6 +1028,7 @@ def stage_analysis(cfg: Config, args) -> None:
                 "flagged_tags": flagged,
                 "excluded_tags": list(excluded.keys()),
                 "shared_phases": shared_applied,
+                "pooled_release": pooled_release,
                 "combined": combined,
             },
             indent=2,
