@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,6 +37,12 @@ class LeapInputs:
     extra_lines: raw tleap lines inserted right after the `source` block and
         before any template is loaded (e.g. `addAtomTypes` for q4md hosts).
     water_model: Amber water model key in WATER_MODELS ('tip3p', 'opc', etc.).
+    protect_water: re-source the water model's leaprc after every other
+        parameter set in solvated builds, so a parameter file loaded by
+        `extra_lines` cannot silently replace the water/ion parameters (e.g.
+        glycam04.dat redefines OW/HW with TIP3P values, which turns OPC water
+        into a 0.9572 Å O-H TIP3P/OPC hybrid). None (default) → automatic: on
+        whenever `extra_lines` loads parameters (see `loads_parameters`).
     """
 
     gaff: str
@@ -43,6 +50,7 @@ class LeapInputs:
     dummy_dir: Optional[Path] = None
     extra_lines: List[str] = field(default_factory=list)
     water_model: str = "tip3p"
+    protect_water: Optional[bool] = None
 
 
 def _water_spec(water_model: str) -> Tuple[str, str]:
@@ -52,6 +60,29 @@ def _water_spec(water_model: str) -> Tuple[str, str]:
             f"unknown water_model {water_model!r}; valid: {sorted(WATER_MODELS)}"
         )
     return WATER_MODELS[key]
+
+
+_PARAM_LOAD_RE = re.compile(r"^\s*(loadamberparams|source)\b", re.IGNORECASE)
+
+
+def loads_parameters(lines: Sequence[str]) -> bool:
+    """True if any tleap line loads a parameter set (`loadAmberParams` or
+    `source`), i.e. could overwrite parameters defined earlier."""
+    return any(_PARAM_LOAD_RE.match(str(line)) for line in lines or [])
+
+
+def water_protection_lines(water_model: str) -> List[str]:
+    """tleap lines that (re-)establish `water_model`'s water and ion
+    parameters. Re-sourcing the leaprc (rather than listing its frcmods)
+    stays correct across AmberTools versions whose ion frcmod sets differ."""
+    leaprc, _ = _water_spec(water_model)
+    return [f"source {leaprc}"]
+
+
+def _protect_water(inp: LeapInputs) -> bool:
+    if inp.protect_water is None:
+        return loads_parameters(inp.extra_lines)
+    return bool(inp.protect_water)
 
 
 def _header(inp: LeapInputs, water: bool) -> List[str]:
@@ -75,6 +106,10 @@ def _header(inp: LeapInputs, water: bool) -> List[str]:
             f'DM2 = loadmol2 {(d / "dm2.mol2").resolve()}',
             f'DM3 = loadmol2 {(d / "dm3.mol2").resolve()}',
         ]
+    if water and _protect_water(inp):
+        # Last parameter load of the script: nothing after it can clobber the
+        # selected water model's OW/HW/EP and ion parameters.
+        lines += water_protection_lines(inp.water_model)
     return lines
 
 

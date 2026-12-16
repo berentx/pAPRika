@@ -37,6 +37,7 @@ setup(
             "data/*.yml",
             "data/*/*.mol2",
             "data/*/*.frcmod",
+            "data/*/*.dat",
             "data/fovus/*.json",
             "data/fovus/*.sh",
         ],
