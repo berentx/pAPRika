@@ -117,3 +117,6 @@ tutorial/windows
 
 # DS_Store
 .DS_Store
+
+# timing output written by test runs
+timer.dat
