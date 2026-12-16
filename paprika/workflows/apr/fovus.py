@@ -30,7 +30,10 @@ from typing import Iterable, List, Optional, Sequence, Tuple, Union
 
 import yaml
 
-from .config import INTERNAL_FIELDS, Config
+from ..common.leap import WATER_MODELS
+from ..common.openff_param import GLYCAM04_DAT
+from ..common.param import q4md_cd_leap_lines, resolve_guest_route
+from .config import FF_DEFAULTS, INTERNAL_FIELDS, Config
 
 logger = logging.getLogger("fovus")
 
@@ -207,7 +210,74 @@ def _resolve_task_spec(source: Union[str, Path]) -> Tuple[str, Path, Path]:
     raise FovusError(f"unsupported APR task source: {source}")
 
 
-def _copy_inputs_and_rewrite(cfg: Config, task_dir: Path) -> dict:
+# Path of the task directory inside the container (run.sh: -v "$PWD":/run).
+CONTAINER_TASK_DIR = "/run"
+
+
+def _pin_ff_routes(
+    cfg: Config, data: dict, task_dir: Path, project_dir: Optional[Path]
+) -> None:
+    """Make a config with non-default FF/charge routes runnable by container
+    images that predate those keys (and need no QM / OpenFF in the cloud).
+
+    The locally parametrized ``host/`` and ``guest/`` mol2 + frcmod become
+    explicit ``*_mol2`` / ``*_frcmod`` overrides, the tleap lines the routes
+    need are prepended to ``extra_leap_lines`` (q4md-CD: atom types,
+    parm99.dat, ``/run/glycam04.dat`` and a re-sourced water model; OpenFF:
+    the guest's addAtomTypes), and every FF-choice key is dropped. Raises
+    FovusError if the local parameters do not exist yet."""
+    custom = {k for k, v in FF_DEFAULTS.items() if data.get(k, v) != v}
+    for k in FF_DEFAULTS:
+        data.pop(k, None)
+    if not custom:
+        return
+    base = Path(project_dir or cfg.config_dir or Path.cwd())
+    lines: list = []
+
+    def pin(which: str) -> None:
+        if getattr(cfg, f"{which}_mol2") and getattr(cfg, f"{which}_frcmod"):
+            return  # explicit overrides are copied as inputs already
+        par = base / which
+        mol2, frcmod = par / f"{which}.mol2", par / f"{which}.frcmod"
+        if not (mol2.is_file() and frcmod.is_file()):
+            raise FovusError(
+                f"[{task_dir.name}] {sorted(custom)} need the locally "
+                f"parametrized {mol2} and {frcmod}; run `python -m "
+                f"paprika.workflows.apr.cli param` in {base} first"
+            )
+        for src, field in ((mol2, f"{which}_mol2"), (frcmod, f"{which}_frcmod")):
+            dest = f"{which}.param{src.suffix}"
+            shutil.copy2(src, task_dir / dest)
+            data[field] = dest
+
+    if custom & {"host_ff", "host_charge"}:
+        pin("host")  # no-op for q4md_cd (explicit host_mol2/frcmod)
+    if cfg.host_ff == "q4md_cd":
+        shutil.copy2(GLYCAM04_DAT, task_dir / GLYCAM04_DAT.name)
+        lines += q4md_cd_leap_lines(f"{CONTAINER_TASK_DIR}/{GLYCAM04_DAT.name}")
+        if not cfg.implicit:
+            # images without common/leap.py's automatic water protection
+            leaprc = WATER_MODELS[cfg.water_model.lower()][0]
+            lines.append(f"source {leaprc}")
+    if custom & {"guest_ff", "guest_charge"}:
+        pin("guest")
+        if resolve_guest_route(cfg)[0] == "openff":
+            f = base / "guest" / "leap_lines.json"
+            if not f.is_file():
+                raise FovusError(
+                    f"[{task_dir.name}] {f} not found; run `param` in {base} first"
+                )
+            lines += json.loads(f.read_text())
+    data["extra_leap_lines"] = lines + list(data.get("extra_leap_lines") or [])
+    logger.info(
+        f"[{task_dir.name}] pinned FF routes {sorted(custom)} as explicit "
+        f"parameter overrides"
+    )
+
+
+def _copy_inputs_and_rewrite(
+    cfg: Config, task_dir: Path, project_dir: Optional[Path] = None
+) -> dict:
     """Copy all input files referenced by ``cfg`` into ``task_dir`` and return
     a portable YAML-ready config dict with relative filenames."""
     data = {k: v for k, v in cfg.to_dict().items() if k not in INTERNAL_FIELDS}
@@ -232,6 +302,9 @@ def _copy_inputs_and_rewrite(cfg: Config, task_dir: Path) -> dict:
         used_names[dest_name] = src
         shutil.copy2(src, task_dir / dest_name)
         data[field] = dest_name
+
+    # after the inputs: pinned parameter files are not config-relative inputs
+    _pin_ff_routes(cfg, data, task_dir, project_dir)
 
     if cfg.extra_leap_lines:
         logger.warning(
@@ -396,7 +469,7 @@ def prepare_job(
     for task_name, src_dir, cfg in specs:
         task_dir = job_dir / task_name
         task_dir.mkdir(parents=True, exist_ok=True)
-        portable = _copy_inputs_and_rewrite(cfg, task_dir)
+        portable = _copy_inputs_and_rewrite(cfg, task_dir, src_dir)
         (task_dir / "config.yml").write_text(yaml.safe_dump(portable, sort_keys=False))
         run_path = task_dir / "run.sh"
         run_path.write_text(script_text)

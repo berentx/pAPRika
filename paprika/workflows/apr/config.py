@@ -19,6 +19,8 @@ import yaml
 from ..common.engine import ENGINES, cupotential_import_error
 from ..common.leap import WATER_MODELS
 from ..common.openmm_run import PLATFORMS
+from ..common.param import GUEST_FF_CHARGES, GUEST_FFS, HOST_CHARGES, HOST_FFS
+from ..common.resp import RESP_BACKENDS
 
 try:
     from yaml import CLoader as Loader
@@ -251,6 +253,33 @@ class Config:
     # Force field
     gaff: str = "gaff2"
 
+    # Host / guest force-field and partial-charge routes (ignored for a
+    # molecule whose *_mol2 / *_frcmod overrides are set — those win).
+    #   host_ff: gaff2 | q4md_cd
+    #     q4md_cd: GLYCAM04-typed q4md-CD files passed as host_mol2 /
+    #       host_frcmod; adds their atom types + parm99.dat + the bundled
+    #       glycam04.dat to tleap (the water model is re-asserted after them).
+    #   host_charge (gaff2): auto | am1bcc | frag_resp | joint_resp
+    #     auto: bundled q4md charges for native β-CD, AM1-BCC otherwise
+    #       (fragment-based for cyclodextrins) — the historical behaviour.
+    #     frag_resp / joint_resp: HF/6-31G* two-stage RESP of the capped
+    #       glucopyranose monomers over resp_conformers conformers, fitted
+    #       per conformer and averaged (frag_resp) or jointly (joint_resp).
+    #   guest_ff: auto | lipid21 | gaff2 | openff-2.2.1
+    #     auto: bundled Lipid21 for resname CHL, GAFF2 + AM1-BCC otherwise.
+    #   guest_charge: auto | am1bcc | resp (gaff2); auto | elf10 | resp
+    #     (openff-2.2.1, elf10 = NAGL AM1-BCC-ELF10); auto (auto, lipid21).
+    # RESP needs QUICK >= 26.03 (GPU; $PAPRIKA_QUICK_BIN) or psi4
+    # (resp_backend: auto | quick | psi4); OpenFF needs openff-toolkit,
+    # openff-interchange and openff-nagl in this environment or in the one
+    # whose python $PAPRIKA_OPENFF_PYTHON names.
+    host_ff: str = "gaff2"
+    host_charge: str = "auto"
+    guest_ff: str = "auto"
+    guest_charge: str = "auto"
+    resp_conformers: int = 5
+    resp_backend: str = "auto"
+
     # Extra tleap lines injected into EVERY tleap script (vacuum build,
     # dummy build, shared solvation and per-window solvation), right after
     # the `source leaprc.*` block and BEFORE any loadamberparams/loadmol2 —
@@ -381,6 +410,7 @@ class Config:
         errors += self._engine_errors()
         errors += self._rest2_errors()
         errors += self._remd_errors()
+        errors += self._ff_errors()
         if errors:
             raise ConfigError("invalid config:\n  - " + "\n  - ".join(errors))
 
@@ -438,6 +468,43 @@ class Config:
                     if t not in TAGS:
                         errs.append(f"share_phases.{phase}: unknown tag {t!r}")
         return errs
+
+    def _ff_errors(self) -> list[str]:
+        errs = []
+        if self.host_ff not in HOST_FFS:
+            errs.append(f"host_ff {self.host_ff!r} not in {list(HOST_FFS)}")
+        if self.host_charge not in HOST_CHARGES:
+            errs.append(f"host_charge {self.host_charge!r} not in {list(HOST_CHARGES)}")
+        if self.host_ff == "q4md_cd":
+            if not (self.host_mol2 and self.host_frcmod):
+                errs.append(
+                    "host_ff: q4md_cd needs the GLYCAM-typed q4md-CD host files "
+                    "as host_mol2 and host_frcmod"
+                )
+            if self.host_charge != "auto":
+                errs.append(
+                    "host_ff: q4md_cd takes its charges from host_mol2; "
+                    "host_charge must be auto"
+                )
+        if self.guest_ff not in GUEST_FFS:
+            errs.append(f"guest_ff {self.guest_ff!r} not in {list(GUEST_FFS)}")
+        elif self.guest_charge not in GUEST_FF_CHARGES[self.guest_ff]:
+            errs.append(
+                f"guest_charge {self.guest_charge!r} is not valid with guest_ff "
+                f"{self.guest_ff}; valid: {list(GUEST_FF_CHARGES[self.guest_ff])}"
+            )
+        n = self.resp_conformers
+        if isinstance(n, bool) or not isinstance(n, int) or n < 1:
+            errs.append("resp_conformers must be an integer >= 1")
+        if self.resp_backend not in RESP_BACKENDS:
+            errs.append(
+                f"resp_backend {self.resp_backend!r} not in {list(RESP_BACKENDS)}"
+            )
+        return errs
+
+    def has_custom_ff(self) -> bool:
+        """True if any FF/charge choice differs from the historical routes."""
+        return any(getattr(self, k) != FF_DEFAULTS[k] for k in FF_DEFAULTS)
 
     def _engine_errors(self) -> list[str]:
         if self.engine not in ENGINES:
@@ -662,6 +729,15 @@ class Config:
 
 
 INTERNAL_FIELDS = {"config_dir"}
+# Defaults of the FF-choice keys (absent in configs older than these keys).
+FF_DEFAULTS = {
+    "host_ff": "gaff2",
+    "host_charge": "auto",
+    "guest_ff": "auto",
+    "guest_charge": "auto",
+    "resp_conformers": 5,
+    "resp_backend": "auto",
+}
 HOST_AXES = ("principal", "guest")
 
 

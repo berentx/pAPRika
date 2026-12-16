@@ -21,6 +21,15 @@ guest_frcmod: null
 
 gaff: gaff2                  # leaprc.<gaff> and antechamber atom types (gaff / gaff2)
 
+# Force-field / partial-charge routes (ignored for a molecule whose *_mol2 /
+# *_frcmod overrides above are set).
+host_ff: gaff2               # gaff2 | q4md_cd (GLYCAM-typed q4md-CD files as host_mol2/host_frcmod)
+host_charge: auto            # auto (bundled q4md for native β-CD, else AM1-BCC) | am1bcc | frag_resp | joint_resp
+guest_ff: auto               # auto (Lipid21 for CHL, else gaff2) | lipid21 | gaff2 | openff-2.2.1
+guest_charge: auto           # gaff2: auto|am1bcc|resp; openff-2.2.1: auto|elf10|resp (elf10 = NAGL)
+resp_conformers: 5           # conformers per RESP fit (HF/6-31G*, two-stage Bayly)
+resp_backend: auto           # auto | quick (GPU, $PAPRIKA_QUICK_BIN) | psi4
+
 # Extra tleap lines inserted after the `source` block of every tleap script
 # (e.g. addAtomTypes for non-GAFF host force fields). Use absolute paths.
 extra_leap_lines: []

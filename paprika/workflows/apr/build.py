@@ -25,6 +25,7 @@ import parmed as pmd
 from paprika.build import align, dummy
 
 from ..common.leap import LeapInputs, build_vacuum, solvate
+from ..common.param import route_leap_lines
 from .config import TAGS, Config
 from .paths import paths
 
@@ -95,7 +96,7 @@ def leap_inputs(cfg: Config, P, dummy_dir: Path | None = None) -> LeapInputs:
             ),
         ],
         dummy_dir=dummy_dir,
-        extra_lines=list(cfg.extra_leap_lines or []),
+        extra_lines=route_leap_lines(cfg, P) + list(cfg.extra_leap_lines or []),
         water_model=cfg.water_model,
     )
 

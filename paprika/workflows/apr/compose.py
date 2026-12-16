@@ -35,11 +35,12 @@ from ..common.atom_names import load_molecule, mol2_atom_names
 from ..common.param import (
     BUNDLED_Q4MD_MOL2,
     GLUCOPYRANOSE,
-    detect_guest_ff,
-    detect_host_ff,
     net_charge,
+    resolve_guest_route,
+    resolve_host_route,
 )
 from .anchors import detect_guest_anchors
+from .config import FF_DEFAULTS, Config
 from .paths import DATA_DIR
 
 logger = logging.getLogger("config")
@@ -165,6 +166,10 @@ def compose(
     host_frcmod: Path | None = None,
     guest_mol2: Path | None = None,
     guest_frcmod: Path | None = None,
+    host_ff: str | None = None,
+    host_charge: str | None = None,
+    guest_ff: str | None = None,
+    guest_charge: str | None = None,
     force: bool = False,
 ) -> dict:
     """Detect settings from the molecules and write `out`. Returns the
@@ -188,14 +193,30 @@ def compose(
     host_resname = host_resname or "MOL"
     guest_resname = guest_resname or "LIG"
 
-    host_route = "override" if host_mol2 else detect_host_ff(host)
-    guest_route = "override" if guest_mol2 else detect_guest_ff(guest_resname)
+    ff = Config(
+        host_ff=host_ff or FF_DEFAULTS["host_ff"],
+        host_charge=host_charge or FF_DEFAULTS["host_charge"],
+        guest_ff=guest_ff or FF_DEFAULTS["guest_ff"],
+        guest_charge=guest_charge or FF_DEFAULTS["guest_charge"],
+        guest_resname=guest_resname,
+        host_mol2=str(host_mol2) if host_mol2 else None,
+        host_frcmod=str(host_frcmod) if host_frcmod else None,
+        guest_mol2=str(guest_mol2) if guest_mol2 else None,
+        guest_frcmod=str(guest_frcmod) if guest_frcmod else None,
+    )
+    errs = ff._ff_errors()
+    if errs:
+        raise ValueError("; ".join(errs))
+    host_route, host_q = resolve_host_route(ff, host)
+    guest_route, guest_q = resolve_guest_route(ff)
+    # OpenFF guests keep antechamber's atom names
+    names_route = "antechamber" if guest_route == "openff" else guest_route
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         h_names = pipeline_names_mol2(host_mol2 or host, host_route, tmp, "host")
         (h1, h2, h3), n_mono = detect_host_anchors(h_names)
-        g_names = pipeline_names_mol2(guest_mol2 or guest, guest_route, tmp, "guest")
+        g_names = pipeline_names_mol2(guest_mol2 or guest, names_route, tmp, "guest")
         g1, g2 = detect_guest_anchors(g_names)
 
     det = {
@@ -225,6 +246,14 @@ def compose(
         "g1": g1,
         "g2": g2,
     }
+    for k, v in (
+        ("host_ff", host_ff),
+        ("host_charge", host_charge),
+        ("guest_ff", guest_ff),
+        ("guest_charge", guest_charge),
+    ):
+        if v is not None:
+            values[k] = v
     if complex_pdb is not None:
         values["complex"] = _rel(complex_pdb, base)
     for k, p in (
@@ -239,9 +268,10 @@ def compose(
         text = _set_key(text, k, v)
     header = (
         "# Composed by `config --host ... --guest ...`. Detected:\n"
-        f"#   host FF route: {host_route} ({n_mono} glucopyranose monomers), "
-        f"net charge {det['host_charge']:+d}\n"
-        f"#   guest FF route: {guest_route}, net charge {det['guest_charge']:+d}\n"
+        f"#   host FF route: {host_route} [{host_q or 'from files'}] "
+        f"({n_mono} glucopyranose monomers), net charge {det['host_charge']:+d}\n"
+        f"#   guest FF route: {guest_route} [{guest_q or 'from files'}], "
+        f"net charge {det['guest_charge']:+d}\n"
         f"#   host anchors h1/h2/h3 = {h1}/{h2}/{h3} (C1 of monomers 0, 2, -2)\n"
         f"#   guest anchors g1/g2 = {g1}/{g2}\n#\n"
     )

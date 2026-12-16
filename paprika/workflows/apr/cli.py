@@ -9,6 +9,7 @@ import logging
 import sys
 from pathlib import Path
 
+from ..common.param import GUEST_CHARGES, GUEST_FFS, HOST_CHARGES, HOST_FFS
 from .config import TAGS, Config, ConfigError, load_config
 from .dispatch import JobsFailed
 from .fovus import (
@@ -131,6 +132,13 @@ def main(argv=None):
         "shared from another tag",
     )
 
+    p_par = sub.add_parser(
+        "param",
+        help="host + guest parametrization only (FF / charge routes of the "
+        "config; RESP and OpenFF run here) — e.g. before `fovus prep`",
+    )
+    p_par.add_argument("--gpu", help="comma list of GPU indices for RESP (QUICK)")
+
     p_ana = sub.add_parser("analysis", help="per-tag ΔG + orientation-averaged")
     p_ana.add_argument("--tag", default="all")
     p_ana.add_argument(
@@ -160,6 +168,14 @@ def main(argv=None):
     p_cfg.add_argument("--host-frcmod", help="explicit host parameters (frcmod)")
     p_cfg.add_argument("--guest-mol2", help="explicit guest parameters (mol2)")
     p_cfg.add_argument("--guest-frcmod", help="explicit guest parameters (frcmod)")
+    p_cfg.add_argument("--host-ff", choices=HOST_FFS, help="host force field")
+    p_cfg.add_argument(
+        "--host-charge", choices=HOST_CHARGES, help="host partial-charge model"
+    )
+    p_cfg.add_argument("--guest-ff", choices=GUEST_FFS, help="guest force field")
+    p_cfg.add_argument(
+        "--guest-charge", choices=GUEST_CHARGES, help="guest partial-charge model"
+    )
     p_cfg.add_argument(
         "-o",
         "--output",
@@ -451,6 +467,10 @@ def _cmd_config(args) -> None:
         host_frcmod=opt(args.host_frcmod),
         guest_mol2=opt(args.guest_mol2),
         guest_frcmod=opt(args.guest_frcmod),
+        host_ff=args.host_ff,
+        host_charge=args.host_charge,
+        guest_ff=args.guest_ff,
+        guest_charge=args.guest_charge,
         force=args.force,
     )
     print(
@@ -564,6 +584,15 @@ def _dispatch_command(args) -> None:
         cfg.mps_per_gpu = args.mps_per_gpu
     if getattr(args, "no_share", False):
         cfg.share_phases = {}
+
+    if args.cmd == "param":
+        from ..common.param import stage_param
+        from .paths import paths
+
+        P = paths(cfg)
+        P.root.mkdir(parents=True, exist_ok=True)
+        stage_param(cfg, P)
+        return
 
     args.tags = _parse_tags(cfg, args.tag)
 
