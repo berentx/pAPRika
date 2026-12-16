@@ -6,24 +6,29 @@ from typing import List
 import openmm.unit as openmm_unit
 import parmed
 
-# Suppress OpenEye license warnings:
-# - Python logging warning from openff.toolkit toolkit registry
-# - C-level license messages written directly to stderr fd=2
-logging.getLogger("openff.toolkit.utils.toolkit_registry").setLevel(logging.ERROR)
-_oe_devnull = os.open(os.devnull, os.O_WRONLY)
-_oe_stderr = os.dup(2)
-os.dup2(_oe_devnull, 2)
-os.close(_oe_devnull)
-try:
-    from openff.toolkit.topology import Molecule
-finally:
-    os.dup2(_oe_stderr, 2)
-    os.close(_oe_stderr)
-
 from openff.units import unit
 from openff.units.openmm import to_openmm
 from openmm.app import PDBFile
 from rdkit.Chem import AllChem as Chem
+
+
+def _openff_molecule():
+    """openff.toolkit's Molecule, imported on first use: only the OpenFF
+    charge path and to_file need it, not the antechamber `parametrize`.
+
+    Suppresses OpenEye license warnings (the toolkit-registry logger and
+    C-level messages written directly to stderr fd 2) during the import."""
+    logging.getLogger("openff.toolkit.utils.toolkit_registry").setLevel(logging.ERROR)
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    saved = os.dup(2)
+    os.dup2(devnull, 2)
+    os.close(devnull)
+    try:
+        from openff.toolkit.topology import Molecule
+    finally:
+        os.dup2(saved, 2)
+        os.close(saved)
+    return Molecule
 
 
 class CyclodextrinFragmenter:
@@ -124,7 +129,9 @@ class CyclodextrinFragmenter:
             writer.close()
 
             # Assign partial charges using OFF-Toolkit with Antechamber Backend
-            molecule_openff = Molecule.from_file(f"./frag{fragment_index}.sdf")
+            molecule_openff = _openff_molecule().from_file(
+                f"./frag{fragment_index}.sdf"
+            )
             molecule_openff.assign_partial_charges(
                 partial_charge_method=partial_charge_method,
                 normalize_partial_charges=True,
@@ -400,7 +407,7 @@ class CyclodextrinFragmenter:
         atom_type: str
             The atom type in MOL2 files -- gaff, gaff2, amber, bcc or sybyl
         """
-        off_molecule = Molecule.from_rdkit(self.input_molecule)
+        off_molecule = _openff_molecule().from_rdkit(self.input_molecule)
 
         # Set residue name
         for atom in off_molecule.atoms:

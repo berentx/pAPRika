@@ -253,7 +253,6 @@ def _pin_ff_routes(
     if custom & {"host_ff", "host_charge"}:
         pin("host")  # no-op for q4md_cd (explicit host_mol2/frcmod)
     if cfg.host_ff == "q4md_cd":
-        shutil.copy2(GLYCAM04_DAT, task_dir / GLYCAM04_DAT.name)
         lines += q4md_cd_leap_lines(f"{CONTAINER_TASK_DIR}/{GLYCAM04_DAT.name}")
         if not cfg.implicit:
             # images without common/leap.py's automatic water protection
@@ -305,6 +304,10 @@ def _copy_inputs_and_rewrite(
 
     # after the inputs: pinned parameter files are not config-relative inputs
     _pin_ff_routes(cfg, data, task_dir, project_dir)
+    # q4md-CD lines (here or from an earlier staging, e.g. `fovus extend`)
+    glycam = f"{CONTAINER_TASK_DIR}/{GLYCAM04_DAT.name}"
+    if any(glycam in str(x) for x in data.get("extra_leap_lines") or []):
+        shutil.copy2(GLYCAM04_DAT, task_dir / GLYCAM04_DAT.name)
 
     if cfg.extra_leap_lines:
         logger.warning(

@@ -261,19 +261,6 @@ def test_host_frag_resp_splices_into_fragmenter_template(tmp_path, monkeypatch):
     file), charges from cyclodextrin_resp in host atom order."""
     import parmed as pmd
 
-    # paprika.build.system.fragmenter imports openff.toolkit at module level
-    # but parametrize() never uses it: stub it where it is not installed.
-    try:
-        import openff.toolkit  # noqa: F401
-    except ImportError:
-        import sys
-        import types
-
-        topo = types.ModuleType("openff.toolkit.topology")
-        topo.Molecule = None
-        monkeypatch.setitem(sys.modules, "openff.toolkit", types.ModuleType("x"))
-        monkeypatch.setitem(sys.modules, "openff.toolkit.topology", topo)
-
     ref_q = np.array([a.charge for a in pmd.load_file(str(Q4MD)).atoms])
     seen = {}
 
@@ -466,3 +453,28 @@ def test_fovus_q4md_cd_glycam_and_water_lines(tmp_path):
         "source leaprc.water.opc",
         "# mine",
     ]
+
+
+def test_restaged_q4md_lines_bring_glycam04(tmp_path):
+    """A config already pinned by an earlier staging (as `fovus extend`
+    re-stages it) has no FF keys but still references /run/glycam04.dat."""
+    proj = _project(
+        tmp_path / "proj",
+        {"extra_leap_lines": param.q4md_cd_leap_lines("/run/glycam04.dat")},
+        host_override=True,
+    )
+    task, data = _staged(prepare_job([proj], tmp_path / "out"))
+    assert (task / "glycam04.dat").is_file()
+
+
+def test_lipid21_guest_must_be_cholesterol(tmp_path):
+    P = paths(_cfg())
+    sdf = tmp_path / "g.sdf"
+    _guest_sdf(sdf)
+    with pytest.raises(ValueError, match="not cholesterol"):
+        param.parametrize_guest(_cfg(guest_ff="lipid21"), P, sdf, tmp_path / "a")
+    # auto (resname CHL) keeps the historical behaviour: warning only
+    mol2, _ = param.parametrize_guest(_cfg(guest_resname="CHL"), P, sdf, tmp_path / "b")
+    assert mol2.read_text() == CHL.read_text()
+    mol2, _ = param.parametrize_guest(_cfg(guest_ff="lipid21"), P, CHL, tmp_path / "c")
+    assert mol2.read_text() == CHL.read_text()

@@ -334,6 +334,16 @@ def _antechamber(
     return out_mol2, out_frcmod
 
 
+def _formula(mol) -> dict:
+    """Element counts (explicit and implicit H)."""
+    out: dict = {}
+    for a in mol.GetAtoms():
+        out[a.GetSymbol()] = out.get(a.GetSymbol(), 0) + 1
+        if a.GetTotalNumHs():
+            out["H"] = out.get("H", 0) + a.GetTotalNumHs()
+    return out
+
+
 def _check_same_atoms(mol, mol2: Path) -> None:
     """The template mol2 must list `mol`'s atoms in the same order."""
     names = mol2_atom_names(mol2)
@@ -461,7 +471,16 @@ def parametrize_guest(cfg, P, guest_path: Path, par_dir: Path) -> tuple[Path, Pa
 
     route, charge = resolve_guest_route(cfg)
     if route == "lipid21":
-        shutil.copy(P.data_dir / "lipid21" / "chl.lipid21.mol2", out_mol2)
+        bundled = P.data_dir / "lipid21" / "chl.lipid21.mol2"
+        if _formula(load_molecule(guest_path)) != _formula(load_molecule(bundled)):
+            msg = (
+                f"{guest_path} is not cholesterol (formula differs from the "
+                f"bundled Lipid21 {bundled.name})"
+            )
+            if getattr(cfg, "guest_ff", "auto") == "lipid21":
+                raise ValueError(f"guest_ff: lipid21: {msg}")
+            logger.warning(f"guest resname CHL → Lipid21, but {msg}")
+        shutil.copy(bundled, out_mol2)
         shutil.copy(P.data_dir / "lipid21" / "chl.frcmod", out_frcmod)
     elif route == "antechamber" and charge == "am1bcc":
         _antechamber(
