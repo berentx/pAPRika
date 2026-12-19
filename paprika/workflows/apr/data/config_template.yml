@@ -148,7 +148,8 @@ rest2_ramp_windows: 5       # linear-sqrt-s at 580 K → 300, 337, 381, 434, 499
 rest2_spacing: linear-sqrt-s
 # REST2 hot region: none = guest only; substituents = guest + the host's
 # substituent groups (host atoms outside the glucopyranose units; the linking
-# glucose O stays cold; hot-cold bonded terms across the boundary x sqrt(s)).
+# glucose O stays cold; hot-cold bonded terms across the boundary x sqrt(s));
+# all = guest + every host atom (host-host x s, host-solvent x sqrt(s)).
 rest2_hot_host: none
 
 # --- Shared topology / replica exchange --------------------------------------

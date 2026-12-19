@@ -210,7 +210,9 @@ class Config:
     # the substituent groups beyond the glucose oxygen/carbon they are
     # attached to, which stays cold; see rest2.host_substituent_atoms).
     # Hot-cold terms across the covalent boundary (1-4 pairs, torsions) are
-    # scaled by sqrt(s). rest2_max_temp_K: auto uses the enlarged atom count.
+    # scaled by sqrt(s). "all": the whole host (cfg.host_resname) is hot
+    # together with the guest (host-host x s, host-solvent x sqrt(s); no
+    # covalent boundary). rest2_max_temp_K: auto uses the enlarged atom count.
     rest2_hot_host: str = "none"
 
     # Shared topology: every pull window gets exactly the atoms (same water
@@ -563,9 +565,9 @@ class Config:
                 f"rest2_spacing must be one of {REST2_SPACINGS}, "
                 f"got {self.rest2_spacing!r}"
             )
-        if self.rest2_hot_host not in ("none", "substituents"):
+        if self.rest2_hot_host not in ("none", "substituents", "all"):
             errs.append(
-                f"rest2_hot_host must be 'none' or 'substituents', "
+                f"rest2_hot_host must be 'none', 'substituents' or 'all', "
                 f"got {self.rest2_hot_host!r}"
             )
         t_max = self.rest2_max_temp_K

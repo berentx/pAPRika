@@ -236,3 +236,69 @@ def test_config_hot_host_validation_and_auto_t_max():
     c = Config(**base)
     # auto T_max decreases with the hot-region size (guest 74 -> +112 arms)
     assert c.rest2_t_max(n_hot=186) < c.rest2_t_max(n_hot=74)
+
+
+# ── rest2_hot_host: all (whole host hot, no covalent boundary) ──────────────
+
+
+def test_hot_host_all_selects_guest_and_every_host_atom():
+    top, _units = _glucose_cd_topology(3, arm=True)
+    atoms = list(top.atoms())
+    host = [a.index for a in atoms if a.residue.name == "MOL"]
+    hot = rest2.hot_atoms(top, "CHL", "MOL", "all")
+    assert hot == sorted(host + [atoms[-1].index])
+    # native CD: "all" is still defined (unlike "substituents")
+    top2, _ = _glucose_cd_topology(3, arm=False)
+    assert len(rest2.hot_atoms(top2, "CHL", "MOL", "all")) == top2.getNumAtoms()
+    with pytest.raises(rest2.Rest2Error, match="residue name"):
+        rest2.hot_atoms(top, "CHL", "XXX", "all")
+
+
+def test_whole_bonded_host_hot_has_no_boundary_terms():
+    """Hot = guest + the complete bonded host chain: the boundary code path
+    must produce nothing (counts and forces as for a guest-only region)."""
+    system, top, pos = bonded_toy()
+    hot = T.GUEST + HOST_CHAIN
+    scaled = T.copy_system(system)
+    counts = rest2.apply_rest2(scaled, hot)
+    assert set(counts) == {"charges", "epsilons", "exceptions", "torsions"}
+    names = [f.getName() for f in scaled.getForces()]
+    assert "Rest2BoundaryTorsions" not in names
+    # host-chain 1-4 pair and both host torsions are now hot-hot (x s)
+    assert counts["exceptions"] == 2  # guest 1-4 + host 1-4
+    assert counts["torsions"] == 3 + 2  # 3 guest (non-zero) + 2 host
+    c0, c1 = T.context(system, pos), T.context(scaled, pos)
+    assert abs(T.energy(c1) - T.energy(c0)) <= 1e-10 * abs(T.energy(c0))
+
+
+@pytest.mark.parametrize("s", [0.9, 0.8156, 0.5])
+def test_whole_host_hot_matches_independent_decomposition(s):
+    system, top, pos = bonded_toy(dispersion=False)
+    hot = T.GUEST + HOST_CHAIN
+    cold = [i for i in range(system.getNumParticles()) if i not in hot]
+    full = T.energy(T.context(system, pos))
+    ebond = _bonded_energy(system, pos)
+    A = T.energy(T.context(_zeroed(system, hot), pos)) - ebond  # hot-hot
+    B = T.energy(T.context(_zeroed(system, cold), pos))  # cold-cold + bonded
+    U_hc = full - A - B
+    scaled = T.copy_system(system)
+    rest2.apply_rest2(scaled, hot)
+    c = T.context(scaled, pos)
+    rest2.set_scale(c, s)
+    want = s * A + math.sqrt(s) * U_hc + B
+    assert abs(T.energy(c) - want) < 1e-6 * max(1.0, abs(want))
+    # the explicit-parameter reference (no offsets) agrees too
+    ref = T.energy(T.context(T.explicitly_scaled(system, hot, s), pos))
+    assert abs(T.energy(c) - ref) < 1e-6 * max(1.0, abs(ref))
+
+
+def test_config_hot_host_all_validation_and_auto_t_max():
+    base = dict(h1="A", h2="B", h3="C", platform="Reference")
+    assert not Config(**base, rest2_hot_host="all")._rest2_errors()
+    c = Config(**base)
+    t = c.rest2_t_max(n_hot=346)
+    assert t < c.rest2_t_max(n_hot=186) < c.rest2_t_max(n_hot=74)
+    # two-ceiling rule: sqrt(s_min) = 1 - 5 sqrt(1 / (7.7 * 346))
+    sq = 1.0 - 5 * math.sqrt(1.0 / (7.7 * 346))
+    assert t == pytest.approx(300.0 / sq**2)
+    assert t == pytest.approx(367.8, abs=0.1)

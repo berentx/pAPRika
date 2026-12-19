@@ -3,7 +3,9 @@
 The hot region is the guest (atoms of cfg.guest_resname) by default; with
 ``rest2_hot_host: substituents`` it also contains the host's substituent
 groups (:func:`host_substituent_atoms`), which are covalently bonded to the
-cold host scaffold. Scaling (s = T0 / T_eff, "hot" = hot-region atom):
+cold host scaffold; with ``rest2_hot_host: all`` it contains every host atom
+(cfg.host_resname), so host-host terms scale by s, host-solvent by sqrt(s),
+and there is no covalent hot/cold boundary (no boundary terms). Scaling (s = T0 / T_eff, "hot" = hot-region atom):
 
 * hot charges              q    -> sqrt(s) q
 * hot LJ epsilon           eps  -> s eps   (Lorentz-Berthelot: hot-hot LJ
@@ -79,7 +81,7 @@ DELTA = 0.01
 
 TORSION_EXPR = f"{PARAM_TORSION}*k*(1+cos(n*theta-theta0))"
 BOUNDARY_TORSION_EXPR = f"sqrt({PARAM_TORSION})*k*(1+cos(n*theta-theta0))"
-HOT_HOST_RULES = ("none", "substituents")
+HOT_HOST_RULES = ("none", "substituents", "all")
 
 
 class Rest2Error(RuntimeError):
@@ -161,13 +163,26 @@ def host_substituent_atoms(topology, resname: str) -> list[int]:
     return sorted(hset - core)
 
 
+def host_atoms(topology, resname: str) -> list[int]:
+    """Every atom of the host (residue name `resname`)."""
+    atoms = [a.index for a in topology.atoms() if a.residue.name == resname]
+    if not atoms:
+        raise Rest2Error(f"no atoms with residue name {resname!r} (host)")
+    return atoms
+
+
 def hot_atoms(topology, guest_resname: str, host_resname: str = None,
               hot_host: str = "none") -> list[int]:
     """REST2 hot region: the guest, plus the host substituent groups when
-    `hot_host` is ``"substituents"``."""  # fmt: skip
+    `hot_host` is ``"substituents"``, or the whole host when it is
+    ``"all"``."""  # fmt: skip
     if hot_host not in HOT_HOST_RULES:
         raise Rest2Error(f"rest2_hot_host {hot_host!r} not in {HOT_HOST_RULES}")
     atoms = guest_atoms(topology, guest_resname)
+    if hot_host == "all":
+        if host_resname == guest_resname:
+            raise Rest2Error("rest2_hot_host: all needs host_resname != guest_resname")
+        return sorted(set(atoms) | set(host_atoms(topology, host_resname)))
     if hot_host == "substituents":
         sub = host_substituent_atoms(topology, host_resname)
         if not sub:
