@@ -1520,8 +1520,17 @@ def run_tag_remd(
         and a.element is not None
         and a.element.symbol != "H"
     ]
+    # REST2 hot region (the attach windows get the same terms for the ladder
+    # comparison). Needs the bond graph, hence the prmtop, not system.pdb.
+    hot = guest
+    if cfg.rest2 and cfg.rest2_hot_host != "none":
+        hot = rest2.cfg_hot_atoms(cfg, app.AmberPrmtopFile(str(T.solvated_top)).topology)
+        logger.info(
+            f"[{tag}] REMD: REST2 hot region = guest + host {cfg.rest2_hot_host} "
+            f"({len(hot)} atoms, {len(hot) - len(guest)} host)"
+        )
     logger.info(f"[{tag}] REMD: building template from {len(dirs)} system.xml")
-    ladder = build_ladder(dirs, guest)
+    ladder = build_ladder(dirs, hot)
     configs = {r: cfg_ for r, (_, cfg_) in enumerate(init)}
     verify_ladder(ladder, [configs[0][0], configs[len(dirs) - 1][0]])
     (out_dir / TEMPLATE_XML).write_text(ladder.template_xml)

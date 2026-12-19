@@ -135,10 +135,19 @@ def build_window_system(
     # REST2 ramp: pull windows get the guest scaling terms (at their s = 1
     # defaults) and a rest2.json recording the window's s; see rest2.py.
     if phase == "pull" and cfg.rest2:
-        guest = rest2.guest_atoms(prmtop.topology, cfg.guest_resname)
-        s = cfg.rest2_scales(n_hot=len(guest))[window_number]
-        counts = rest2.apply_rest2(system, guest)
-        rest2.write_meta(out_xml.parent, s, cfg.temperature_K, counts)
+        hot = rest2.cfg_hot_atoms(cfg, prmtop.topology)
+        s = cfg.rest2_scales(n_hot=len(hot))[window_number]
+        counts = rest2.apply_rest2(system, hot)
+        hot_region = None
+        if cfg.rest2_hot_host != "none":
+            n_guest = len(rest2.guest_atoms(prmtop.topology, cfg.guest_resname))
+            hot_region = {
+                "rule": f"guest + host {cfg.rest2_hot_host}",
+                "n_hot": len(hot),
+                "n_guest": n_guest,
+                "n_host": len(hot) - n_guest,
+            }
+        rest2.write_meta(out_xml.parent, s, cfg.temperature_K, counts, hot_region)
 
     out_xml.write_text(openmm.XmlSerializer.serialize(system))
 
@@ -201,9 +210,7 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
     if cfg.rest2:
         n_pull = len([w for w in window_list if w.startswith("p")])
         n_hot = len(
-            rest2.guest_atoms(
-                app.AmberPrmtopFile(str(active_top)).topology, cfg.guest_resname
-            )
+            rest2.cfg_hot_atoms(cfg, app.AmberPrmtopFile(str(active_top)).topology)
         )
         scales = cfg.rest2_scales(n_hot=n_hot)
         if len(scales) != n_pull:
@@ -215,7 +222,8 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
         mode = "auto" if isinstance(cfg.rest2_max_temp_K, str) else "explicit"
         logger.info(
             f"[{tag}] REST2: spacing={cfg.rest2_spacing}, "
-            f"T_max={t_max:.1f} K ({mode}, n_hot={n_hot}), "
+            f"T_max={t_max:.1f} K ({mode}, n_hot={n_hot}, "
+            f"hot_host={cfg.rest2_hot_host}), s_min={min(scales):.4f}, "
             f"ramp={cfg.rest2_ramp_windows}"
         )
 

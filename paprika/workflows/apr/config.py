@@ -205,6 +205,13 @@ class Config:
     rest2_max_temp_K: Union[float, str] = "auto"
     rest2_ramp_windows: int = 5
     rest2_spacing: str = "linear-sqrt-s"
+    # REST2 hot region beyond the guest: "none" (default, guest only) or
+    # "substituents" (also every host atom outside the glucopyranose units:
+    # the substituent groups beyond the glucose oxygen/carbon they are
+    # attached to, which stays cold; see rest2.host_substituent_atoms).
+    # Hot-cold terms across the covalent boundary (1-4 pairs, torsions) are
+    # scaled by sqrt(s). rest2_max_temp_K: auto uses the enlarged atom count.
+    rest2_hot_host: str = "none"
 
     # Shared topology: every pull window gets exactly the atoms (same water
     # count, ions and residue order) of <tag>/complex/solvated.prmtop and the
@@ -555,6 +562,11 @@ class Config:
             errs.append(
                 f"rest2_spacing must be one of {REST2_SPACINGS}, "
                 f"got {self.rest2_spacing!r}"
+            )
+        if self.rest2_hot_host not in ("none", "substituents"):
+            errs.append(
+                f"rest2_hot_host must be 'none' or 'substituents', "
+                f"got {self.rest2_hot_host!r}"
             )
         t_max = self.rest2_max_temp_K
         if isinstance(t_max, str):

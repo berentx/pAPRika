@@ -1,21 +1,32 @@
-"""REST2 ramp: guest-only solute tempering along the pull (no exchange).
+"""REST2 ramp: solute tempering of a "hot" region along the pull (no exchange).
 
-Scaling (s = T0 / T_eff, guest = atoms of cfg.guest_resname):
+The hot region is the guest (atoms of cfg.guest_resname) by default; with
+``rest2_hot_host: substituents`` it also contains the host's substituent
+groups (:func:`host_substituent_atoms`), which are covalently bonded to the
+cold host scaffold. Scaling (s = T0 / T_eff, "hot" = hot-region atom):
 
-* guest charges            q    -> sqrt(s) q
-* guest LJ epsilon         eps  -> s eps   (Lorentz-Berthelot: guest-guest LJ
-                                            x s, guest-environment x sqrt(s))
-* guest-guest exceptions   qq, eps -> s qq, s eps   (1-4 pairs)
-* guest torsions (proper and improper PeriodicTorsionForce terms whose four
-  atoms are all guest)     k    -> s k
+* hot charges              q    -> sqrt(s) q
+* hot LJ epsilon           eps  -> s eps   (Lorentz-Berthelot: hot-hot LJ
+                                            x s, hot-cold x sqrt(s))
+* hot-hot exceptions       qq, eps -> s qq, s eps   (1-4 pairs)
+* hot-cold exceptions      qq, eps -> sqrt(s) qq, sqrt(s) eps  (1-4 pairs
+                           across a covalent hot/cold boundary; exclusions,
+                           qq = eps = 0, need nothing)
+* torsions (proper and improper PeriodicTorsionForce terms) whose four atoms
+  are all hot              k    -> s k
+* torsions with hot and cold atoms (across a covalent boundary)
+                           k    -> sqrt(s) k
 
-Bonds, angles, host, water, ions and all restraints are unscaled, so
+Bonds, angles, the cold atoms (host scaffold, water, ions) and all restraints
+are unscaled, so
 
     U(s) = s U_gg + sqrt(s) U_ge + U_rest                                (1)
 
-(U_gg: guest-guest nonbonded + guest torsions, U_ge: guest-environment
-nonbonded; PME self, exclusion, net-charge background and dispersion-
+(U_gg: hot-hot nonbonded + all-hot torsions, U_ge: hot-cold nonbonded +
+boundary torsions; PME self, exclusion, net-charge background and dispersion-
 correction terms are bilinear in the charges/epsilons and fit the same form).
+For a guest-only hot region there are no boundary terms and the system is
+identical to the one built before boundaries were supported.
 
 The scaling is carried by Context global parameters, so one Context can
 evaluate U at a neighbouring s:
@@ -67,6 +78,8 @@ KJ_PER_KCAL = 4.184
 DELTA = 0.01
 
 TORSION_EXPR = f"{PARAM_TORSION}*k*(1+cos(n*theta-theta0))"
+BOUNDARY_TORSION_EXPR = f"sqrt({PARAM_TORSION})*k*(1+cos(n*theta-theta0))"
+HOT_HOST_RULES = ("none", "substituents")
 
 
 class Rest2Error(RuntimeError):
@@ -81,6 +94,99 @@ def guest_atoms(topology, resname: str) -> list[int]:
     if not atoms:
         raise Rest2Error(f"no atoms with residue name {resname!r} (guest)")
     return atoms
+
+
+def _pyranose_rings(adj: dict, elem: dict, atoms: set) -> list[tuple]:
+    """6-membered rings of exactly 5 C + 1 O within `atoms` (bond graph)."""
+    rings = set()
+    for a in atoms:
+        if elem[a] != "O":
+            continue
+        # paths O - c1 - c2 - c3 - c4 - c5 - O through carbons only
+        stack = [(a, (a,))]
+        while stack:
+            cur, path = stack.pop()
+            if len(path) == 6:
+                if a in adj[cur]:
+                    rings.add(tuple(sorted(path)))
+                continue
+            for nb in adj[cur]:
+                if nb in path or nb not in atoms or elem[nb] != "C":
+                    continue
+                stack.append((nb, path + (nb,)))
+    return sorted(rings)
+
+
+def host_substituent_atoms(topology, resname: str) -> list[int]:
+    """Host atoms that are not part of a glucopyranose unit, by a bond-graph
+    rule (no atom names or indices):
+
+    core = every pyranose ring (6-ring of 5 C + 1 O: C1-C5, O5) + every
+    exocyclic carbon bonded to a ring carbon (C6) + every oxygen bonded to a
+    ring carbon or to such a C6 (O1/O4 glycosidic, O2, O3, O6) + hydrogens
+    bonded to core atoms. Substituents = all other host atoms, i.e. each
+    substituent group starts at the first atom beyond the glucose oxygen
+    (or carbon) it is attached to; that linking O stays in the core (cold).
+
+    For a native CD the result is empty. Raises if the host has no
+    pyranose ring."""
+    host = [a for a in topology.atoms() if a.residue.name == resname]
+    if not host:
+        raise Rest2Error(f"no atoms with residue name {resname!r} (host)")
+    hset = {a.index for a in host}
+    elem = {
+        a.index: (a.element.symbol if a.element is not None else "?") for a in host
+    }
+    adj = {i: set() for i in hset}
+    for b in topology.bonds():
+        i, j = b[0].index, b[1].index
+        if i in hset and j in hset:
+            adj[i].add(j)
+            adj[j].add(i)
+    rings = _pyranose_rings(adj, elem, hset)
+    if not rings:
+        raise Rest2Error(f"host {resname!r}: no pyranose (5 C + 1 O) ring found")
+    ring_atoms = {i for r in rings for i in r}
+    ring_c = {i for i in ring_atoms if elem[i] == "C"}
+    core = set(ring_atoms)
+    c6 = {
+        n
+        for c in ring_c
+        for n in adj[c]
+        if n not in ring_atoms and elem[n] == "C"
+    }
+    core |= c6
+    core |= {n for c in ring_c | c6 for n in adj[c] if elem[n] == "O"}
+    core |= {n for c in list(core) for n in adj[c] if elem[n] == "H"}
+    return sorted(hset - core)
+
+
+def hot_atoms(topology, guest_resname: str, host_resname: str = None,
+              hot_host: str = "none") -> list[int]:
+    """REST2 hot region: the guest, plus the host substituent groups when
+    `hot_host` is ``"substituents"``."""  # fmt: skip
+    if hot_host not in HOT_HOST_RULES:
+        raise Rest2Error(f"rest2_hot_host {hot_host!r} not in {HOT_HOST_RULES}")
+    atoms = guest_atoms(topology, guest_resname)
+    if hot_host == "substituents":
+        sub = host_substituent_atoms(topology, host_resname)
+        if not sub:
+            raise Rest2Error(
+                f"rest2_hot_host: substituents but host {host_resname!r} has no "
+                f"substituent atoms (native cyclodextrin?)"
+            )
+        atoms = sorted(set(atoms) | set(sub))
+    return atoms
+
+
+def cfg_hot_atoms(cfg, topology) -> list[int]:
+    """:func:`hot_atoms` for a workflow Config."""
+    return hot_atoms(
+        topology,
+        cfg.guest_resname,
+        cfg.host_resname,
+        getattr(cfg, "rest2_hot_host", "none"),
+    )
 
 
 def _nonbonded(system) -> openmm.NonbondedForce:
@@ -109,7 +215,7 @@ def apply_rest2(system, guest: list[int]) -> dict:
         if eps != 0.0:
             nb.addParticleParameterOffset(PARAM_EPS, i, 0.0, 0.0, eps)
             n_eps += 1
-    n_exc = 0
+    n_exc = n_bexc = 0
     for k in range(nb.getNumExceptions()):
         i, j, qq, _sig, eps = nb.getExceptionParameters(k)
         qq = qq.value_in_unit(openmm.unit.elementary_charge**2)
@@ -118,40 +224,58 @@ def apply_rest2(system, guest: list[int]) -> dict:
             continue
         inside = (i in gset) + (j in gset)
         if inside == 1:
-            raise Rest2Error(
-                f"exception {k} ({i}, {j}) couples guest and non-guest atoms; "
-                f"REST2 scaling of such pairs is not defined"
-            )
+            # 1-4 pair across a covalent hot/cold boundary: sqrt(s), like
+            # every other hot-cold interaction.
+            nb.addExceptionParameterOffset(PARAM_Q, k, qq, 0.0, eps)
+            n_bexc += 1
         if inside == 2:
             nb.addExceptionParameterOffset(PARAM_EPS, k, qq, 0.0, eps)
             n_exc += 1
 
-    tors = openmm.CustomTorsionForce(TORSION_EXPR)
-    tors.addGlobalParameter(PARAM_TORSION, 1.0)
-    for name in ("n", "theta0", "k"):
-        tors.addPerTorsionParameter(name)
-    group = None
+    def _custom(expr):
+        f = openmm.CustomTorsionForce(expr)
+        f.addGlobalParameter(PARAM_TORSION, 1.0)
+        for name in ("n", "theta0", "k"):
+            f.addPerTorsionParameter(name)
+        return f
+
+    tors = _custom(TORSION_EXPR)  # all four atoms hot: x s
+    btors = _custom(BOUNDARY_TORSION_EXPR)  # hot and cold atoms: x sqrt(s)
+    group = bgroup = None
     for f in system.getForces():
         if not isinstance(f, openmm.PeriodicTorsionForce):
             continue
         for t in range(f.getNumTorsions()):
             a, b, c, d, per, phase, k = f.getTorsionParameters(t)
-            if not {a, b, c, d} <= gset:
+            n_in = len({a, b, c, d} & gset)
+            if n_in == 0:
                 continue
             k_val = k.value_in_unit(openmm.unit.kilojoule_per_mole)
             if k_val == 0.0:
                 continue
-            tors.addTorsion(
+            target = tors if {a, b, c, d} <= gset else btors
+            target.addTorsion(
                 a, b, c, d, [float(per), phase.value_in_unit(openmm.unit.radian), k_val]
             )
             f.setTorsionParameters(t, a, b, c, d, per, phase, 0.0)
-            group = f.getForceGroup()
+            if target is tors:
+                group = f.getForceGroup()
+            else:
+                bgroup = f.getForceGroup()
     if tors.getNumTorsions():
         tors.setForceGroup(group)
         tors.setName("Rest2GuestTorsions")
         system.addForce(tors)
-    return {"charges": n_q, "epsilons": n_eps, "exceptions": n_exc,
-            "torsions": tors.getNumTorsions()}  # fmt: skip
+    if btors.getNumTorsions():
+        btors.setForceGroup(bgroup)
+        btors.setName("Rest2BoundaryTorsions")
+        system.addForce(btors)
+    counts = {"charges": n_q, "epsilons": n_eps, "exceptions": n_exc,
+              "torsions": tors.getNumTorsions()}  # fmt: skip
+    if n_bexc or btors.getNumTorsions():
+        counts["boundary_exceptions"] = n_bexc
+        counts["boundary_torsions"] = btors.getNumTorsions()
+    return counts
 
 
 # ── Context helpers ──────────────────────────────────────────────────────────
@@ -239,7 +363,9 @@ class Rest2Reporter:
 # ── Window metadata and dU/ds files ──────────────────────────────────────────
 
 
-def write_meta(window_dir: Path, s: float, t0: float, counts: dict) -> None:
+def write_meta(
+    window_dir: Path, s: float, t0: float, counts: dict, hot_region: dict = None
+) -> None:
     from ..common.openmm_run import atomic_write_text
 
     meta = {
@@ -251,6 +377,8 @@ def write_meta(window_dir: Path, s: float, t0: float, counts: dict) -> None:
         "duds_units": "kcal/mol per unit s",
         "scaled_terms": counts,
     }
+    if hot_region is not None:
+        meta["hot_region"] = hot_region
     atomic_write_text(Path(window_dir) / META, json.dumps(meta, indent=1) + "\n")
 
 
