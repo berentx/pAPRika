@@ -294,9 +294,12 @@ def _compute_per_tag(cfg: Config, tag: str, method: str = "ti-block") -> dict:
     fe_r, sem_r = _phase(+1, "release")
     fe_ref = -1 * res["ref_state_work"]
 
-    # REST2: work of changing the guest scaling along the pull, W_rest2 =
-    # ∫<dU/ds> ds (bound → unbound, like the pull restraint work), reported
-    # with the same binding-cycle sign as fe_pull: fe_rest2 = -W_rest2.
+    # REST2: work of changing the guest scaling along the ladder (pull, or
+    # attach + pull with rest2_ramp_phase: attach), W_rest2 = ∫<dU/ds> ds
+    # (bound → unbound, like the pull restraint work), reported with the
+    # same binding-cycle sign as fe_pull: fe_rest2 = -W_rest2. With the attach
+    # ramp the attach TI above is at each window's own s (path in (λ, s)),
+    # and the s-leg of that path is in W_rest2, so the sum stays exact.
     rest2_res = _rest2_for_tag(cfg, T, guest, tag)
     fe_x = sem_x = 0.0
     if rest2_res is not None:
@@ -349,7 +352,9 @@ def _rest2_for_tag(cfg: Config, T, guest, tag: str) -> dict | None:
     for rest2 but the windows were built without it."""
     from paprika.restraints.restraints import create_window_list
 
-    pull = [w for w in create_window_list(guest) if w.startswith("p")]
+    wl = create_window_list(guest)
+    pull = [w for w in wl if w.startswith("p")]
+    attach = [w for w in wl if w.startswith("a")]
     has = [rest2.read_meta(T.windows_dir / w) is not None for w in pull]
     if not any(has):
         if cfg.rest2:
@@ -361,14 +366,49 @@ def _rest2_for_tag(cfg: Config, T, guest, tag: str) -> dict | None:
     if not all(has):
         missing = [w for w, h in zip(pull, has) if not h]
         raise RuntimeError(f"[{tag}] REST2 metadata missing for {missing}")
+    # rest2_ramp_phase: attach — the attach windows of the ladder are scaled
+    # too (a000 at s = 1 ... p000 at s_min). The on-disk record decides:
+    # either every attach window has rest2.json or none has.
+    has_a = [rest2.read_meta(T.windows_dir / w) is not None for w in attach]
+    if any(has_a) and not all(has_a):
+        missing = [w for w, h in zip(attach, has_a) if not h]
+        raise RuntimeError(f"[{tag}] REST2 metadata missing for attach {missing}")
+    if cfg.rest2_attach_ramp() and attach and not any(has_a):
+        raise RuntimeError(
+            f"[{tag}] config has rest2_ramp_phase: attach but the attach windows "
+            f"have no {rest2.META} — they were built without REST2"
+        )
+    ladder = (attach if any(has_a) else []) + pull
     res = rest2.rest2_work(
         T.windows_dir,
-        pull,
+        ladder,
         frames=lambda d: dcd_frame_count(d / "production.dcd"),
     )
+    if res["s"][0] != 1.0 or res["s"][-1] != 1.0:
+        raise RuntimeError(
+            f"[{tag}] REST2 path not closed: s = {res['s'][0]} at "
+            f"{ladder[0]} and {res['s'][-1]} at {ladder[-1]} (both must be 1)"
+        )
+    if any(has_a):
+        n_a = len(attach)
+        w = np.array(res["weights"])
+        g = np.array(res["mean_duds"])
+        # Split of W at p000 (the trapezoid intervals a000..p000 vs p000..end).
+        s_arr = np.array(res["s"])
+        ds = np.diff(s_arr)
+        seg = ds * (g[:-1] + g[1:]) / 2.0
+        res["W_attach"] = float(np.sum(seg[:n_a]))
+        res["W_pull"] = float(np.sum(seg[n_a:]))
+        assert abs(res["W_attach"] + res["W_pull"] - float(np.dot(w, g))) < 1e-9
     logger.info(
         f"[{tag}] REST2: W_rest2 = {res['W']:+.3f} ± {res['sem']:.3f} kcal/mol "
-        f"over {len(pull)} pull windows (s = {min(res['s']):.3f}..1)"
+        f"over {len(ladder)} windows ({len(ladder) - len(pull)} attach + "
+        f"{len(pull)} pull, s = {min(res['s']):.3f}..1)"
+        + (
+            f"; attach part {res['W_attach']:+.3f}, pull part {res['W_pull']:+.3f}"
+            if "W_attach" in res
+            else ""
+        )
     )
     return res
 

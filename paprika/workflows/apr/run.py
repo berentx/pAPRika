@@ -431,7 +431,9 @@ def _reseed_from_neighbors(
             try:
                 pos = _load_donor_positions_nm(rst)
             except Exception as exc:
-                logger.warning(f"[{name}] failed to read {cand.name}/equilibration.rst: {exc}")
+                logger.warning(
+                    f"[{name}] failed to read {cand.name}/equilibration.rst: {exc}"
+                )
                 continue
             if len(pos) < n_solute or not np.all(np.isfinite(pos[:n_solute])):
                 continue
@@ -554,6 +556,14 @@ def _rest2_meta(cfg: Config, window_dir: Path, system) -> dict | None:
             f"[{window_dir.name}] config has rest2: {cfg.rest2} but the window "
             f"was built {'with' if meta else 'without'} REST2 — rebuild the "
             f"pull windows' system.xml (init) or restore the config"
+        )
+    is_attach = window_dir.name.startswith("a")
+    if is_attach and cfg.rest2_attach_ramp() != (meta is not None):
+        raise RuntimeError(
+            f"[{window_dir.name}] config has rest2_ramp_phase: "
+            f"{cfg.rest2_ramp_phase} (rest2: {cfg.rest2}) but the attach window "
+            f"was built {'with' if meta else 'without'} REST2 — rebuild the "
+            f"attach windows' system.xml (init) or restore the config"
         )
     return meta
 

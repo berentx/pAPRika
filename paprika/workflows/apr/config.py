@@ -48,6 +48,7 @@ FRAME_PS = 10.0
 # per-atom hot–environment coupling c_atom = 7.7 (kT)^2/atom, and per-rung
 # residual REST2 exchange variance budget dV_budget = 1.0 (kT)^2.
 REST2_SPACINGS = ("linear-sqrt-s", "geom-T")
+REST2_RAMP_PHASES = ("pull", "attach")
 REST2_T_PHYS_K = 580.0
 REST2_C_ATOM = 7.7
 REST2_DV_BUDGET = 1.0
@@ -203,6 +204,16 @@ class Config:
     rest2_max_temp_K: Union[float, str] = "auto"
     rest2_ramp_windows: int = 5
     rest2_spacing: str = "linear-sqrt-s"
+    # Where the up-ramp happens. "pull" (default): as described above.
+    # "attach": a000 (restraints off) is at s = 1 and s ramps down over the
+    # attach windows of the REMD ladder (same spacing rule, spread evenly over
+    # the attach intervals) so p000 — the attach lambda = 1 endpoint — is
+    # already at s_min; the pull plateaus from p000 and ramps back to s = 1
+    # over the last rest2_ramp_windows pull windows as before. Attach windows
+    # then record dU/ds too and fe_rest2 integrates over attach + pull.
+    # rest2_max_temp_K: auto still keys T_max to rest2_ramp_windows, so s_min
+    # is the same in both modes.
+    rest2_ramp_phase: str = "pull"
 
     # Shared topology: every pull window gets exactly the atoms (same water
     # count, ions and residue order) of <tag>/complex/solvated.prmtop and the
@@ -479,7 +490,10 @@ class Config:
         if isinstance(n, bool) or not isinstance(n, int) or n < 1:
             errs.append("rest2_ramp_windows must be an integer >= 1")
             return errs
-        if not isinstance(self.rest2_spacing, str) or self.rest2_spacing not in REST2_SPACINGS:
+        if (
+            not isinstance(self.rest2_spacing, str)
+            or self.rest2_spacing not in REST2_SPACINGS
+        ):
             errs.append(
                 f"rest2_spacing must be one of {REST2_SPACINGS}, "
                 f"got {self.rest2_spacing!r}"
@@ -507,6 +521,29 @@ class Config:
                 f"({self.temperature_K})"
             )
         n_pull = len(self.pull_distances())
+        phase = self.rest2_ramp_phase
+        if not isinstance(phase, str) or phase not in REST2_RAMP_PHASES:
+            errs.append(
+                f"rest2_ramp_phase must be one of {REST2_RAMP_PHASES}, "
+                f"got {phase!r}"
+            )
+            return errs
+        if phase == "attach":
+            if n_pull < n + 1:
+                errs.append(
+                    f"rest2_ramp_phase: attach with rest2_ramp_windows={n} needs "
+                    f">= {n + 1} pull windows (p000 at T_max, {n} down to T0 at "
+                    f"the last); the pull schedule has {n_pull}"
+                )
+            if len(str(self.attach_fractions).split()) < 2:
+                errs.append("rest2_ramp_phase: attach needs >= 2 attach fractions")
+            if isinstance(self.share_phases, dict) and "attach" in self.share_phases:
+                errs.append(
+                    "rest2_ramp_phase: attach cannot be combined with a shared "
+                    "attach phase (share_phases.attach): the REST2 work over "
+                    "the attach windows would come from another tag"
+                )
+            return errs
         need = 2 * n + 3
         if n_pull < need:
             errs.append(
@@ -593,19 +630,48 @@ class Config:
         n = int(self.rest2_ramp_windows)
         t0 = float(self.temperature_K)
         t_max = self.rest2_t_max(n_hot=n_hot)
+        attach_ramp = self.rest2_ramp_phase == "attach"
         if self.rest2_spacing == "linear-sqrt-s":
             sqrt_s_min = math.sqrt(t0 / t_max)
             scales = []
             for i in range(n_pull):
-                k = min(i, n, n_pull - 1 - i)
+                k = min(n, n_pull - 1 - i) if attach_ramp else min(i, n, n_pull - 1 - i)
                 sqrt_s = 1.0 - (k / n) * (1.0 - sqrt_s_min)
                 scales.append(sqrt_s * sqrt_s)
             return scales
         temps = []
         for i in range(n_pull):
-            k = min(i, n, n_pull - 1 - i)
+            k = min(n, n_pull - 1 - i) if attach_ramp else min(i, n, n_pull - 1 - i)
             temps.append(t0 * (t_max / t0) ** (k / n))
         return [t0 / t for t in temps]
+
+    def rest2_attach_ramp(self) -> bool:
+        """REST2 on and ramped up over the attach windows."""
+        return bool(self.rest2) and self.rest2_ramp_phase == "attach"
+
+    def rest2_attach_scales(
+        self, n_attach: int, n_hot: Optional[int] = None
+    ) -> list[float] | None:
+        """REST2 s of the `n_attach` attach windows of the REMD ladder
+        (a000 .. a{n_attach-1}; with continuous APR the last attach fraction
+        is p000), or None unless ``rest2_ramp_phase: attach``. a000 is at
+        s = 1 and the ramp continues evenly to p000 at s_min (index
+        n_attach), with the same spacing rule as the pull ramp: constant
+        Δ√s (``linear-sqrt-s``) or geometric T (``geom-T``)."""
+        if not self.rest2_attach_ramp():
+            return None
+        n_attach = int(n_attach)
+        if n_attach < 1:
+            raise ValueError(f"n_attach must be >= 1, got {n_attach}")
+        t0 = float(self.temperature_K)
+        t_max = self.rest2_t_max(n_hot=n_hot)
+        if self.rest2_spacing == "linear-sqrt-s":
+            sqrt_s_min = math.sqrt(t0 / t_max)
+            return [
+                (1.0 - (i / n_attach) * (1.0 - sqrt_s_min)) ** 2
+                for i in range(n_attach)
+            ]
+        return [t0 / (t0 * (t_max / t0) ** (i / n_attach)) for i in range(n_attach)]
 
     def pull_distances(self) -> np.ndarray:
         """Pull-window D1↔G1 targets (Å): pull_schedule zones if set, else

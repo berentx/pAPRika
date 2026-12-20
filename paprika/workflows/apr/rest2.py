@@ -1,5 +1,8 @@
 """REST2 ramp: guest-only solute tempering along the pull (no exchange).
 
+(With rest2_ramp_phase: attach the up-ramp is over the attach windows of the
+REMD ladder instead: a000 at s = 1 ... p000 at s_min; see Config.)
+
 Scaling (s = T0 / T_eff, guest = atoms of cfg.guest_resname):
 
 * guest charges            q    -> sqrt(s) q
@@ -313,7 +316,8 @@ def trapezoid_weights(s: np.ndarray) -> np.ndarray:
 
 
 def rest2_work(windows_dir: Path, pull_windows: list[str], frames=None) -> dict:
-    """W_rest2 = integral of <dU/ds> ds over the pull windows (in pull order,
+    """W_rest2 = integral of <dU/ds> ds over the given REST2 windows in ladder
+    order (pull windows, or attach + pull with rest2_ramp_phase: attach;
     bound -> unbound), kcal/mol, with its SEM from blocked per-window SEMs
     propagated through the trapezoid weights.
 

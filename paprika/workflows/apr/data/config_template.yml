@@ -134,6 +134,12 @@ rest2: true
 rest2_max_temp_K: auto
 rest2_ramp_windows: 5       # linear-sqrt-s at 580 K → 300, 337, 381, 434, 499, 580 K
 rest2_spacing: linear-sqrt-s
+# rest2_ramp_phase: pull (default, as above) or attach: a000 at temperature_K
+# ramping evenly (same spacing rule) over the attach windows so p000 is
+# already at rest2_max_temp_K; the pull plateaus from p000 and ramps down as
+# above (needs >= rest2_ramp_windows + 1 pull windows). Attach windows then
+# record dU/ds and fe_rest2 covers attach + pull. Same T_max as pull mode.
+rest2_ramp_phase: pull
 
 # --- Shared topology / replica exchange --------------------------------------
 # shared_topology: every pull window is trimmed to the water count, ions and
