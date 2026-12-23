@@ -1,11 +1,16 @@
 """REST2 ramp: solute tempering of a "hot" region along the pull (no exchange).
 
+(With rest2_ramp_phase: attach the up-ramp is over the attach windows of the
+REMD ladder instead: a000 at s = 1 ... p000 at s_min; see Config.)
+
 The hot region is the guest (atoms of cfg.guest_resname) by default; with
 ``rest2_hot_host: substituents`` it also contains the host's substituent
 groups (:func:`host_substituent_atoms`), which are covalently bonded to the
 cold host scaffold; with ``rest2_hot_host: all`` it contains every host atom
 (cfg.host_resname), so host-host terms scale by s, host-solvent by sqrt(s),
-and there is no covalent hot/cold boundary (no boundary terms). Scaling (s = T0 / T_eff, "hot" = hot-region atom):
+and there is no covalent hot/cold boundary (no boundary terms).
+
+Scaling (s = T0 / T_eff, "hot" = hot-region atom):
 
 * hot charges              q    -> sqrt(s) q
 * hot LJ epsilon           eps  -> s eps   (Lorentz-Berthelot: hot-hot LJ
@@ -450,7 +455,8 @@ def trapezoid_weights(s: np.ndarray) -> np.ndarray:
 
 
 def rest2_work(windows_dir: Path, pull_windows: list[str], frames=None) -> dict:
-    """W_rest2 = integral of <dU/ds> ds over the pull windows (in pull order,
+    """W_rest2 = integral of <dU/ds> ds over the given REST2 windows in ladder
+    order (pull windows, or attach + pull with rest2_ramp_phase: attach;
     bound -> unbound), kcal/mol, with its SEM from blocked per-window SEMs
     propagated through the trapezoid weights.
 

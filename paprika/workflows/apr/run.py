@@ -557,6 +557,14 @@ def _rest2_meta(cfg: Config, window_dir: Path, system) -> dict | None:
             f"was built {'with' if meta else 'without'} REST2 — rebuild the "
             f"pull windows' system.xml (init) or restore the config"
         )
+    is_attach = window_dir.name.startswith("a")
+    if is_attach and cfg.rest2_attach_ramp() != (meta is not None):
+        raise RuntimeError(
+            f"[{window_dir.name}] config has rest2_ramp_phase: "
+            f"{cfg.rest2_ramp_phase} (rest2: {cfg.rest2}) but the attach window "
+            f"was built {'with' if meta else 'without'} REST2 — rebuild the "
+            f"attach windows' system.xml (init) or restore the config"
+        )
     return meta
 
 

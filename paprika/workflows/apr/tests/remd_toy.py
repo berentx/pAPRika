@@ -141,10 +141,21 @@ def window_positions(struct, window: str) -> np.ndarray:
     return xyz
 
 
-def make_ladder(root: Path, rest2_on=True, wall=True, torsion=False, seed=3) -> dict:
+def make_ladder(
+    root: Path,
+    rest2_on=True,
+    wall=True,
+    torsion=False,
+    seed=3,
+    attach_scales=None,
+    pull_scales=None,
+) -> dict:
     """Write <root>/<TAG>/{complex/solvated.pdb, windows/<w>/...}: system.xml,
     system.pdb, minimized.pdb, equilibration.rst (+ rest2.json) per window
-    and the restraint JSONs. Returns {"windows": [...], "struct": ...}."""
+    and the restraint JSONs. Returns {"windows": [...], "struct": ...}.
+    `attach_scales` (one s per attach window of the ladder) also puts the
+    REST2 terms on the attach windows (rest2_ramp_phase: attach);
+    `pull_scales` replaces SCALES for the pull windows."""
     struct = structure()
     windows = (len(ATTACH), len(PULL), 0)
     T = Path(root) / TAG
@@ -194,9 +205,14 @@ def make_ladder(root: Path, rest2_on=True, wall=True, torsion=False, seed=3) -> 
         if phase == "attach":
             for r in walls:
                 apply_dat_restraint(system, r, "attach", n, force_group=13)
+        s_w = None
         if phase == "pull" and rest2_on:
+            s_w = (SCALES if pull_scales is None else pull_scales)[n]
+        elif phase == "attach" and rest2_on and attach_scales is not None:
+            s_w = attach_scales[n]
+        if s_w is not None:
             counts = rest2.apply_rest2(system, GUEST)
-            rest2.write_meta(d, SCALES[n], 300.0, counts)
+            rest2.write_meta(d, s_w, 300.0, counts)
         (d / "system.xml").write_text(openmm.XmlSerializer.serialize(system))
         win = struct.copy(pmd.Structure)
         win.coordinates = window_positions(struct, w)
@@ -207,8 +223,8 @@ def make_ladder(root: Path, rest2_on=True, wall=True, torsion=False, seed=3) -> 
             openmm.VerletIntegrator(0.001),
             openmm.Platform.getPlatformByName("Reference"),
         )
-        if phase == "pull" and rest2_on:
-            rest2.set_scale(ctx, SCALES[n])
+        if s_w is not None:
+            rest2.set_scale(ctx, s_w)
         ctx.setPositions(win.coordinates * 0.1)
         openmm.LocalEnergyMinimizer.minimize(ctx, 1.0, 500)
         ctx.setVelocitiesToTemperature(300.0, int(rng.integers(1 << 30)))

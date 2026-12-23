@@ -151,6 +151,12 @@ rest2_spacing: linear-sqrt-s
 # glucose O stays cold; hot-cold bonded terms across the boundary x sqrt(s));
 # all = guest + every host atom (host-host x s, host-solvent x sqrt(s)).
 rest2_hot_host: none
+# rest2_ramp_phase: pull (default, as above) or attach: a000 at temperature_K
+# ramping evenly (same spacing rule) over the attach windows so p000 is
+# already at rest2_max_temp_K; the pull plateaus from p000 and ramps down as
+# above (needs >= rest2_ramp_windows + 1 pull windows). Attach windows then
+# record dU/ds and fe_rest2 covers attach + pull. Same T_max as pull mode.
+rest2_ramp_phase: pull
 
 # --- Shared topology / replica exchange --------------------------------------
 # shared_topology: every pull window is trimmed to the water count, ions and

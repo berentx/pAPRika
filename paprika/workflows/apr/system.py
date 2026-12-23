@@ -79,6 +79,19 @@ def create_system(cfg: Config, prmtop: app.AmberPrmtopFile) -> openmm.System:
     )
 
 
+def _hot_region(cfg: Config, topology, hot) -> dict | None:
+    """rest2.json record of an enlarged hot region (None = guest only)."""
+    if cfg.rest2_hot_host == "none":
+        return None
+    n_guest = len(rest2.guest_atoms(topology, cfg.guest_resname))
+    return {
+        "rule": f"guest + host {cfg.rest2_hot_host}",
+        "n_hot": len(hot),
+        "n_guest": n_guest,
+        "n_host": len(hot) - n_guest,
+    }
+
+
 def build_window_system(
     cfg: Config,
     prmtop_path: Path,
@@ -134,22 +147,58 @@ def build_window_system(
 
     # REST2 ramp: pull windows get the guest scaling terms (at their s = 1
     # defaults) and a rest2.json recording the window's s; see rest2.py.
+    # With rest2_ramp_phase: attach the attach windows of the ladder get them
+    # too (a000 at s = 1, ramping to s_min at p000).
     if phase == "pull" and cfg.rest2:
         hot = rest2.cfg_hot_atoms(cfg, prmtop.topology)
         s = cfg.rest2_scales(n_hot=len(hot))[window_number]
         counts = rest2.apply_rest2(system, hot)
-        hot_region = None
-        if cfg.rest2_hot_host != "none":
-            n_guest = len(rest2.guest_atoms(prmtop.topology, cfg.guest_resname))
-            hot_region = {
-                "rule": f"guest + host {cfg.rest2_hot_host}",
-                "n_hot": len(hot),
-                "n_guest": n_guest,
-                "n_host": len(hot) - n_guest,
-            }
-        rest2.write_meta(out_xml.parent, s, cfg.temperature_K, counts, hot_region)
+        rest2.write_meta(
+            out_xml.parent,
+            s,
+            cfg.temperature_K,
+            counts,
+            _hot_region(cfg, prmtop.topology, hot),
+        )
+    elif phase == "attach" and cfg.rest2_attach_ramp():
+        hot = rest2.cfg_hot_atoms(cfg, prmtop.topology)
+        n_attach = _n_attach_windows(guest_restraints)
+        if window_number >= n_attach:
+            raise RuntimeError(
+                f"{window}: attach window outside the {n_attach}-window ladder"
+            )
+        s = cfg.rest2_attach_scales(n_attach, n_hot=len(hot))[window_number]
+        counts = rest2.apply_rest2(system, hot)
+        rest2.write_meta(
+            out_xml.parent,
+            s,
+            cfg.temperature_K,
+            counts,
+            _hot_region(cfg, prmtop.topology, hot),
+        )
 
     out_xml.write_text(openmm.XmlSerializer.serialize(system))
+
+
+def _n_attach_windows(guest_restraints) -> int:
+    """Attach windows in the window list (with continuous APR the last attach
+    fraction is p000, so this is len(attach_fractions) - 1)."""
+    return sum(1 for w in create_window_list(guest_restraints) if w.startswith("a"))
+
+
+def rest2_ladder_scales(cfg: Config, window_list: list, n_hot: int) -> dict:
+    """{window: s} for every REST2 window of `window_list` (attach windows
+    only with rest2_ramp_phase: attach), in ladder order."""
+    out = {}
+    if not cfg.rest2:
+        return out
+    attach = [w for w in window_list if w.startswith("a")]
+    pull = [w for w in window_list if w.startswith("p")]
+    a_s = cfg.rest2_attach_scales(len(attach), n_hot=n_hot)
+    if a_s is not None:
+        out.update(zip(attach, a_s))
+    out.update(zip(pull, cfg.rest2_scales(n_hot=n_hot)))
+    return out
 
 
 def stage_build_systems(cfg: Config, tag: str) -> None:
@@ -226,6 +275,12 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
             f"hot_host={cfg.rest2_hot_host}), s_min={min(scales):.4f}, "
             f"ramp={cfg.rest2_ramp_windows}"
         )
+        if cfg.rest2_attach_ramp():
+            ladder_s = rest2_ladder_scales(cfg, window_list, n_hot)
+            logger.info(
+                f"[{tag}] REST2 ramp_phase=attach s ladder: "
+                + " ".join(f"{w}={v:.4f}" for w, v in ladder_s.items())
+            )
 
     shared = cfg.uses_shared_topology()
     dummy_ref = T.solvated_pdb if shared else None
