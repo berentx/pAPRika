@@ -401,7 +401,9 @@ def test_extend_job_phase_and_window_continuation(tmp_path):
 def test_resolve_image_path_defaults_to_storage_tar():
     from paprika.workflows.apr.fovus import resolve_image_path
 
-    assert DEFAULT_IMAGE_PATH.startswith("/fovus-storage/") and DEFAULT_IMAGE_PATH.endswith(".tar")
+    assert DEFAULT_IMAGE_PATH.startswith(
+        "/fovus-storage/"
+    ) and DEFAULT_IMAGE_PATH.endswith(".tar")
     assert resolve_image_path(DEFAULT_IMAGE) == DEFAULT_IMAGE_PATH
     assert resolve_image_path("me/custom:v1") == "me/custom:v1"
     assert resolve_image_path("me/custom:v1", "/fovus-storage/files/images/x.tar") == (

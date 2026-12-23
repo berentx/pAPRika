@@ -761,7 +761,9 @@ class fe_calc(object):
                         ).to(self.angle_unit)
 
                     if rest.mask3 is not None:
-                        force_constants_T[l][r] = force_constants_T[l][r].to(unit.kcal/unit.mol/unit.degree**2)
+                        force_constants_T[l][r] = force_constants_T[l][r].to(
+                            openff_unit.kcal / openff_unit.mol / openff_unit.degree**2
+                        )
 
                 # Compute the potential ... for each frame, sum the contributions for each restraint
                 # Note, we multiply by beta, and do some extra [l,:,None] to
@@ -970,8 +972,10 @@ class fe_calc(object):
         # extract magnitudes first, take the python max.
         max_force_constants = (
             np.array(
-                [max(fc.magnitude for fc in force_constants[r])
-                 for r in range(len(active_rest))]
+                [
+                    max(fc.magnitude for fc in force_constants[r])
+                    for r in range(len(active_rest))
+                ]
             )
             * force_units
         )
@@ -1005,7 +1009,7 @@ class fe_calc(object):
                         self.angle_unit
                     )
 
-                #if rest.mask3 is not None:
+                # if rest.mask3 is not None:
                 #    force_constants_T[k][r] = force_constants_T[k][r].to(unit.kcal/unit.mol/unit.degree**2)
                 #    max_force_constants[r] = max_force_constants[r].to(unit.kcal/unit.mol/unit.degree**2)
 
@@ -1249,11 +1253,11 @@ class fe_calc(object):
                         phase
                     ][method]["fraction_fe_matrix"][fraction][0, -1]
 
-                    self.results[phase][method]["fraction_sem"][
-                        fraction
-                    ] = self.results[phase][method]["fraction_sem_matrix"][fraction][
-                        0, -1
-                    ]
+                    self.results[phase][method]["fraction_sem"][fraction] = (
+                        self.results[phase][method]["fraction_sem_matrix"][fraction][
+                            0, -1
+                        ]
+                    )
 
                 # Set these higher level (total) values, which will be slightly
                 # easier to access
@@ -1275,23 +1279,23 @@ class fe_calc(object):
                     # Store convergence values, which are helpful for running
                     # simulations
                     windows = len(self.results[phase][method]["sem_matrix"])
-                    self.results[phase][method][
-                        "largest_neighbor"
-                    ] = openff_unit.Quantity(
-                        np.ones([windows], np.float64) * -1.0,
-                        units=self.energy_unit,
+                    self.results[phase][method]["largest_neighbor"] = (
+                        openff_unit.Quantity(
+                            np.ones([windows], np.float64) * -1.0,
+                            units=self.energy_unit,
+                        )
                     )
                     logger.info(f"{phase}: computing largest_neighbor for {method}...")
 
                     for i in range(windows):
                         if i == 0:
-                            self.results[phase][method]["largest_neighbor"][
-                                i
-                            ] = self.results[phase][method]["sem_matrix"][i][i + 1]
+                            self.results[phase][method]["largest_neighbor"][i] = (
+                                self.results[phase][method]["sem_matrix"][i][i + 1]
+                            )
                         elif i == windows - 1:
-                            self.results[phase][method]["largest_neighbor"][
-                                i
-                            ] = self.results[phase][method]["sem_matrix"][i][i - 1]
+                            self.results[phase][method]["largest_neighbor"][i] = (
+                                self.results[phase][method]["sem_matrix"][i][i - 1]
+                            )
                         else:
                             left = self.results[phase][method]["sem_matrix"][i][i - 1]
                             right = self.results[phase][method]["sem_matrix"][i][i + 1]
@@ -1376,7 +1380,10 @@ class fe_calc(object):
                     phases = ["attach", "release"]
 
                 for phase in phases:
-                    if restraint.phase[phase]["force_constants"] is not None and len(restraint.phase[phase]["force_constants"]) > 0:
+                    if (
+                        restraint.phase[phase]["force_constants"] is not None
+                        and len(restraint.phase[phase]["force_constants"]) > 0
+                    ):
                         force_index = -1
                         if phase == "release":
                             force_index = 0
@@ -1759,7 +1766,7 @@ def ref_state_work(
     g_tg,
     energy_unit=openff_unit.kcal / openff_unit.mole,
 ):
-    """
+    r"""
     Computes the free energy to release a molecule from some restrained translational
     and orientational configuration (relative to another molecule or lab frame) into
     the reference configuration: standard concentration (1.0/1660.5392 Å³) and
@@ -2009,7 +2016,9 @@ def integrate_bootstraps(x, ys, x_intp=None, matrix="full"):
                         continue
                     beg = x_idxs[i]
                     end = x_idxs[j]
-                    int_matrix[i, j, cycle] = _trapezoid(y_intp[beg:end], x_intp[beg:end])
+                    int_matrix[i, j, cycle] = _trapezoid(
+                        y_intp[beg:end], x_intp[beg:end]
+                    )
 
     # Setup matrices to store the average/sem values.
     # Is it bad that the default is 0.0 rather than None?

@@ -76,9 +76,9 @@ def test_orig_and_frag_indices_same_length(bcd_fragmenter):
         bcd_fragmenter._capped_monomers_atom_indices,
         bcd_fragmenter._capped_monomers_frag_real_indices,
     ):
-        assert len(orig) == len(frag), (
-            f"Mismatch: len(orig_indices)={len(orig)} != len(frag_indices)={len(frag)}"
-        )
+        assert len(orig) == len(
+            frag
+        ), f"Mismatch: len(orig_indices)={len(orig)} != len(frag_indices)={len(frag)}"
 
 
 def test_atom_element_consistency_orig_vs_frag(bcd_fragmenter):
@@ -118,9 +118,7 @@ def test_raw_fragment_ordering_differs_across_monomers(bcd_fragmenter):
         bcd_fragmenter._capped_monomers_frag_real_indices,
         bcd_fragmenter._capped_monomers,
     ):
-        pattern = tuple(
-            cap_frag.GetAtomWithIdx(i).GetAtomicNum() for i in frag_indices
-        )
+        pattern = tuple(cap_frag.GetAtomWithIdx(i).GetAtomicNum() for i in frag_indices)
         patterns.append(pattern)
 
     # For BCD.sdf, not all patterns are the same — this confirms the ordering
@@ -170,9 +168,9 @@ def test_orig_indices_cover_all_molecule_atoms(bcd_fragmenter):
     all_orig = set()
     for orig_indices in bcd_fragmenter._capped_monomers_atom_indices:
         all_orig.update(orig_indices)
-    assert all_orig == set(range(n_atoms)), (
-        f"orig_indices cover {len(all_orig)} atoms; expected {n_atoms}"
-    )
+    assert all_orig == set(
+        range(n_atoms)
+    ), f"orig_indices cover {len(all_orig)} atoms; expected {n_atoms}"
 
 
 # ---------------------------------------------------------------------------
@@ -187,7 +185,9 @@ def test_frag_mol2_charge_mae_vs_direct():
     """
     frag = parmed.load_file(FRAG_MOL2, structure=True)
     direct = parmed.load_file(DIRECT_MOL2, structure=True)
-    assert len(frag.atoms) == len(direct.atoms), "Atom count mismatch between mol2 files"
+    assert len(frag.atoms) == len(
+        direct.atoms
+    ), "Atom count mismatch between mol2 files"
 
     frag_q = np.array([a.charge for a in frag.atoms])
     direct_q = np.array([a.charge for a in direct.atoms])
@@ -206,7 +206,9 @@ def test_frag_mol2_max_charge_diff_vs_direct():
     frag_q = np.array([a.charge for a in frag.atoms])
     direct_q = np.array([a.charge for a in direct.atoms])
     max_diff = np.max(np.abs(frag_q - direct_q))
-    assert max_diff < 0.1, f"Max charge difference {max_diff:.4f} e exceeds 0.1 e threshold"
+    assert (
+        max_diff < 0.1
+    ), f"Max charge difference {max_diff:.4f} e exceeds 0.1 e threshold"
 
 
 def test_frag_mol2_atom_types_match_direct():
@@ -222,9 +224,8 @@ def test_frag_mol2_atom_types_match_direct():
         for i in range(len(frag.atoms))
         if frag.atoms[i].type != direct.atoms[i].type
     ]
-    assert not mismatches, (
-        f"{len(mismatches)} atom type mismatches: "
-        + ", ".join(f"atom {i}: {ft!r} vs {dt!r}" for i, ft, dt in mismatches[:5])
+    assert not mismatches, f"{len(mismatches)} atom type mismatches: " + ", ".join(
+        f"atom {i}: {ft!r} vs {dt!r}" for i, ft, dt in mismatches[:5]
     )
 
 

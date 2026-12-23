@@ -136,9 +136,7 @@ def host_substituent_atoms(topology, resname: str) -> list[int]:
     if not host:
         raise Rest2Error(f"no atoms with residue name {resname!r} (host)")
     hset = {a.index for a in host}
-    elem = {
-        a.index: (a.element.symbol if a.element is not None else "?") for a in host
-    }
+    elem = {a.index: (a.element.symbol if a.element is not None else "?") for a in host}
     adj = {i: set() for i in hset}
     for b in topology.bonds():
         i, j = b[0].index, b[1].index
@@ -151,12 +149,7 @@ def host_substituent_atoms(topology, resname: str) -> list[int]:
     ring_atoms = {i for r in rings for i in r}
     ring_c = {i for i in ring_atoms if elem[i] == "C"}
     core = set(ring_atoms)
-    c6 = {
-        n
-        for c in ring_c
-        for n in adj[c]
-        if n not in ring_atoms and elem[n] == "C"
-    }
+    c6 = {n for c in ring_c for n in adj[c] if n not in ring_atoms and elem[n] == "C"}
     core |= c6
     core |= {n for c in ring_c | c6 for n in adj[c] if elem[n] == "O"}
     core |= {n for c in list(core) for n in adj[c] if elem[n] == "H"}
@@ -171,8 +164,9 @@ def host_atoms(topology, resname: str) -> list[int]:
     return atoms
 
 
-def hot_atoms(topology, guest_resname: str, host_resname: str = None,
-              hot_host: str = "none") -> list[int]:
+def hot_atoms(
+    topology, guest_resname: str, host_resname: str = None, hot_host: str = "none"
+) -> list[int]:
     """REST2 hot region: the guest, plus the host substituent groups when
     `hot_host` is ``"substituents"``, or the whole host when it is
     ``"all"``."""  # fmt: skip

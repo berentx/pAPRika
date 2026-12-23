@@ -46,13 +46,19 @@ def bonded_toy(dispersion=False):
     for i, j in ((a, b), (b, c), (c, d), (a, c), (b, d)):
         nb.addException(i, j, 0.0, 0.1, 0.0)
     nb.addException(a, d, q[0] * q[3] / 1.2, 0.32, 0.55 / 2.0)  # 1-4, cold-hot
-    bonds = [f for f in system.getForces() if isinstance(f, openmm.HarmonicBondForce)][0]
+    bonds = [f for f in system.getForces() if isinstance(f, openmm.HarmonicBondForce)][
+        0
+    ]
     for i, j in ((a, b), (b, c), (c, d)):
         bonds.addBond(i, j, 0.153, 2.0e5)
-    angles = [f for f in system.getForces() if isinstance(f, openmm.HarmonicAngleForce)][0]
+    angles = [
+        f for f in system.getForces() if isinstance(f, openmm.HarmonicAngleForce)
+    ][0]
     angles.addAngle(a, b, c, math.radians(112), 400.0)
     angles.addAngle(b, c, d, math.radians(112), 400.0)
-    tors = [f for f in system.getForces() if isinstance(f, openmm.PeriodicTorsionForce)][0]
+    tors = [
+        f for f in system.getForces() if isinstance(f, openmm.PeriodicTorsionForce)
+    ][0]
     tors.addTorsion(a, b, c, d, 3, 0.0, 5.0)  # mixed (2 cold, 2 hot)
     tors.addTorsion(a, b, c, d, 1, 0.3, 2.0)  # mixed
     pos = pos.value_in_unit(unit.nanometer).copy()

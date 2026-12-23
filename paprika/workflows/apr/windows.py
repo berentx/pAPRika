@@ -514,7 +514,7 @@ def _stage_snapshots_for_other_phases(cfg: Config, tag: str) -> None:
     n_release = len(cfg.release_fractions.split())
     n_pull = len(cfg.pull_distances())
 
-    last_pull_dir = T.windows_dir / f"p{n_pull-1:03d}"
+    last_pull_dir = T.windows_dir / f"p{n_pull - 1:03d}"
 
     # Attach windows use the build-stage equil snapshot (same shared topology
     # as solvated.prmtop). Pull windows have their own per-window topology.

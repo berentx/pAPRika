@@ -41,6 +41,7 @@ class MinimizationError(RuntimeError):
 
     pass
 
+
 # cuPotential's direct-space cell grid needs >= 3 cells per axis of at least
 # one cutoff each: Context creation fails for a box side < 3 x cutoff, and a
 # run whose box shrinks below it raises "box shrank below the direct-space
@@ -212,9 +213,7 @@ def check_minimized_state(
     if not math.isfinite(max_f):
         reasons.append(f"non-finite force on {worst}")
     elif max_force is not None and max_f > max_force:
-        reasons.append(
-            f"max|F| = {max_f:.1f} kJ/(mol·nm) > {max_force:.0f} on {worst}"
-        )
+        reasons.append(f"max|F| = {max_f:.1f} kJ/(mol·nm) > {max_force:.0f} on {worst}")
     if reasons:
         prefix = f"[{where}] " if where else ""
         raise MinimizationError(
@@ -301,7 +300,9 @@ def minimize_energy(
             return False
         energy_kj, max_f, worst = minimization_diagnostics(sim)
         if not math.isfinite(energy_kj) or not math.isfinite(max_f):
-            fallback_reason = f"non-finite state (E={energy_kj}, max|F|={max_f} on {worst})"
+            fallback_reason = (
+                f"non-finite state (E={energy_kj}, max|F|={max_f} on {worst})"
+            )
         elif max_force is not None and max_f > max_force:
             fallback_reason = (
                 f"stalled at E={energy_kj:.1f} kJ/mol, "
@@ -336,8 +337,10 @@ def minimize_energy(
             )
             sim.context.setPositions(min_pos)
             e_after, f_after, worst_after = minimization_diagnostics(sim)
-            if math.isfinite(e_after) and math.isfinite(f_after) and (
-                max_force is None or f_after <= max_force
+            if (
+                math.isfinite(e_after)
+                and math.isfinite(f_after)
+                and (max_force is None or f_after <= max_force)
             ):
                 logger.info(
                     f"{prefix}stock OpenMM ({fb_plat}) minimization converged: "

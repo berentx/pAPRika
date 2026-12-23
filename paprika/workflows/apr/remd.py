@@ -941,14 +941,10 @@ class AsyncRE:
         ]
         active_res = [
             (float(s) / n if n else None)
-            for s, n in zip(
-                self.active_res_sum.tolist(), self.active_res_n.tolist()
-            )
+            for s, n in zip(self.active_res_sum.tolist(), self.active_res_n.tolist())
         ]
         if self.K > 0:
-            dk = np.asarray(self.state_of, dtype=float) - np.arange(
-                self.K, dtype=float
-            )
+            dk = np.asarray(self.state_of, dtype=float) - np.arange(self.K, dtype=float)
             spans = np.asarray(self.visited_max, dtype=int) - np.asarray(
                 self.visited_min, dtype=int
             )
@@ -1524,7 +1520,9 @@ def run_tag_remd(
     # comparison). Needs the bond graph, hence the prmtop, not system.pdb.
     hot = guest
     if cfg.rest2 and cfg.rest2_hot_host != "none":
-        hot = rest2.cfg_hot_atoms(cfg, app.AmberPrmtopFile(str(T.solvated_top)).topology)
+        hot = rest2.cfg_hot_atoms(
+            cfg, app.AmberPrmtopFile(str(T.solvated_top)).topology
+        )
         logger.info(
             f"[{tag}] REMD: REST2 hot region = guest + host {cfg.rest2_hot_host} "
             f"({len(hot)} atoms, {len(hot) - len(guest)} host)"

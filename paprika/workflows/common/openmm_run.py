@@ -90,7 +90,7 @@ def _dcd_layout(path: Path):
     if len(head) < _DCD_HEADER_BYTES or head[4:8] != b"CORD":
         raise RuntimeError(f"{path} is not a readable DCD file")
     (n_header,) = struct.unpack("<i", head[8:12])
-    (first_step, interval) = struct.unpack("<ii", head[12:20])
+    first_step, interval = struct.unpack("<ii", head[12:20])
     (has_box,) = struct.unpack("<i", head[48:52])
     (n_atoms,) = struct.unpack("<i", head[268:272])
     if n_atoms <= 0 or n_header < 0:

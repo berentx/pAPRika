@@ -310,5 +310,7 @@ def test_check_minimized_state_raises_clear_diagnostics():
         openmm.Platform.getPlatformByName("Reference"),
     )
     sim.context.setPositions([openmm.Vec3(1.0, 0.0, 0.0)] * unit.nanometer)
-    with pytest.raises(engine.MinimizationError, match=r"\[p001\].*max\|F\|.*CHL1:H152"):
+    with pytest.raises(
+        engine.MinimizationError, match=r"\[p001\].*max\|F\|.*CHL1:H152"
+    ):
         engine.check_minimized_state(sim, energy_limit=0.0, where="p001")

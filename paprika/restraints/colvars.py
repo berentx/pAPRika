@@ -107,7 +107,7 @@ class Colvars(Plumed):
         # header line
         self.header_line = (
             f"ColvarsTrajFrequency {self.output_freq}\n"
-            f"ColvarsRestartFrequency {self.output_freq*100} "
+            f"ColvarsRestartFrequency {self.output_freq * 100} "
         )
 
     def dump_to_file(self):

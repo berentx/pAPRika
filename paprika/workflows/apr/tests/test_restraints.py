@@ -221,16 +221,26 @@ def test_changing_signature_ignores_constant_restraints():
 def test_pool_release_inflates_sem_on_disagreement():
     pt = {
         "ud": {
-            "fe_attach": -10.0, "sem_attach": 0.2,
-            "fe_pull": -12.0, "sem_pull": 0.3,
-            "fe_release": 9.45, "sem_release": 0.3,
-            "fe_ref": 5.5, "fe_bind": -7.05, "sem": 0.47,
+            "fe_attach": -10.0,
+            "sem_attach": 0.2,
+            "fe_pull": -12.0,
+            "sem_pull": 0.3,
+            "fe_release": 9.45,
+            "sem_release": 0.3,
+            "fe_ref": 5.5,
+            "fe_bind": -7.05,
+            "sem": 0.47,
         },
         "dd": {
-            "fe_attach": -10.0, "sem_attach": 0.2,
-            "fe_pull": -12.0, "sem_pull": 0.3,
-            "fe_release": 12.75, "sem_release": 0.3,
-            "fe_ref": 5.5, "fe_bind": -3.75, "sem": 0.47,
+            "fe_attach": -10.0,
+            "sem_attach": 0.2,
+            "fe_pull": -12.0,
+            "sem_pull": 0.3,
+            "fe_release": 12.75,
+            "sem_release": 0.3,
+            "fe_ref": 5.5,
+            "fe_bind": -3.75,
+            "sem": 0.47,
         },
     }
     meta = analysis.pool_release_across_tags(pt)
@@ -249,16 +259,26 @@ def test_shared_release_covariance_preserves_full_sem():
     # and zero noise in attach/pull. Combined SEM MUST equal 1.0 (not 1/sqrt(2))!
     pt = {
         "ud": {
-            "fe_attach": -10.0, "sem_attach": 0.0,
-            "fe_pull": -10.0, "sem_pull": 0.0,
-            "fe_release": 10.0, "sem_release": 1.0,
-            "fe_ref": 5.0, "fe_bind": -5.0, "sem": 1.0,
+            "fe_attach": -10.0,
+            "sem_attach": 0.0,
+            "fe_pull": -10.0,
+            "sem_pull": 0.0,
+            "fe_release": 10.0,
+            "sem_release": 1.0,
+            "fe_ref": 5.0,
+            "fe_bind": -5.0,
+            "sem": 1.0,
         },
         "dd": {
-            "fe_attach": -10.0, "sem_attach": 0.0,
-            "fe_pull": -10.0, "sem_pull": 0.0,
-            "fe_release": 10.0, "sem_release": 1.0,
-            "fe_ref": 5.0, "fe_bind": -5.0, "sem": 1.0,
+            "fe_attach": -10.0,
+            "sem_attach": 0.0,
+            "fe_pull": -10.0,
+            "sem_pull": 0.0,
+            "fe_release": 10.0,
+            "sem_release": 1.0,
+            "fe_ref": 5.0,
+            "fe_bind": -5.0,
+            "sem": 1.0,
         },
     }
     out_shared = analysis._orientation_averaged(
@@ -272,21 +292,33 @@ def test_shared_release_covariance_preserves_full_sem():
 def test_combine_separate_tasks_pools_release():
     raw = {
         "ud": {
-            "fe_attach": -10.0, "sem_attach": 0.2,
-            "fe_pull": -12.0, "sem_pull": 0.3,
-            "fe_release": 10.0, "sem_release": 0.4,
-            "fe_ref": 5.5, "fe_bind": -6.5, "sem": 0.54,
+            "fe_attach": -10.0,
+            "sem_attach": 0.2,
+            "fe_pull": -12.0,
+            "sem_pull": 0.3,
+            "fe_release": 10.0,
+            "sem_release": 0.4,
+            "fe_ref": 5.5,
+            "fe_bind": -6.5,
+            "sem": 0.54,
         },
         "dd": {
-            "fe_attach": -10.0, "sem_attach": 0.2,
-            "fe_pull": -12.0, "sem_pull": 0.3,
-            "fe_release": 10.2, "sem_release": 0.4,
-            "fe_ref": 5.5, "fe_bind": -6.3, "sem": 0.54,
+            "fe_attach": -10.0,
+            "sem_attach": 0.2,
+            "fe_pull": -12.0,
+            "sem_pull": 0.3,
+            "fe_release": 10.2,
+            "sem_release": 0.4,
+            "fe_ref": 5.5,
+            "fe_bind": -6.3,
+            "sem": 0.54,
         },
     }
     out = analysis.combine_separate_tasks(raw, temperature_K=300.0, pool_release=True)
     assert out["pooled_release"]["fe_release"] == pytest.approx(10.1)
-    assert out["pooled_release"]["sem_release"] == pytest.approx(0.4 / np.sqrt(2), abs=1e-4)
+    assert out["pooled_release"]["sem_release"] == pytest.approx(
+        0.4 / np.sqrt(2), abs=1e-4
+    )
     assert out["combined"]["avg_logsumexp_kcal_mol"] == pytest.approx(
         -6.4 - analysis.KB * 300.0 * np.log(2.0), abs=0.05
     )

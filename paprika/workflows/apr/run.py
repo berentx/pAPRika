@@ -431,7 +431,9 @@ def _reseed_from_neighbors(
             try:
                 pos = _load_donor_positions_nm(rst)
             except Exception as exc:
-                logger.warning(f"[{name}] failed to read {cand.name}/equilibration.rst: {exc}")
+                logger.warning(
+                    f"[{name}] failed to read {cand.name}/equilibration.rst: {exc}"
+                )
                 continue
             if len(pos) < n_solute or not np.all(np.isfinite(pos[:n_solute])):
                 continue

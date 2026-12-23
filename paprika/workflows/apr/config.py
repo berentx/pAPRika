@@ -79,9 +79,7 @@ class Config:
     # acceptance; k_dist=2.5 kcal/mol/A^2 with 0.40/0.50/0.45 A pull spacing
     # for flat 25–38% pull acceptance and ~20% fewer windows; equal-SEM
     # ascending release spacing across the 12–75% band).
-    attach_fractions: str = (
-        "0.00 0.70 2.20 5.20 10.50 18.50 30.00 46.50 69.50 100.00"
-    )
+    attach_fractions: str = "0.00 0.70 2.20 5.20 10.50 18.50 30.00 46.50 69.50 100.00"
     release_fractions: str = (
         "0.00 5.80 12.00 19.30 27.30 36.60 46.00 59.20 74.90 100.00"
     )
@@ -460,7 +458,7 @@ class Config:
                     f"got r_start={z['r_start']}"
                 )
             if prev_end is not None and abs(float(z["r_start"]) - prev_end) > 1e-9:
-                errs.append(f"pull_schedule[{i}] is not contiguous with zone {i-1}")
+                errs.append(f"pull_schedule[{i}] is not contiguous with zone {i - 1}")
             prev_end = float(z["r_end"])
         return errs
 
@@ -560,7 +558,10 @@ class Config:
         if isinstance(n, bool) or not isinstance(n, int) or n < 1:
             errs.append("rest2_ramp_windows must be an integer >= 1")
             return errs
-        if not isinstance(self.rest2_spacing, str) or self.rest2_spacing not in REST2_SPACINGS:
+        if (
+            not isinstance(self.rest2_spacing, str)
+            or self.rest2_spacing not in REST2_SPACINGS
+        ):
             errs.append(
                 f"rest2_spacing must be one of {REST2_SPACINGS}, "
                 f"got {self.rest2_spacing!r}"

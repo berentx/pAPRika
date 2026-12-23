@@ -411,7 +411,7 @@ class CyclodextrinFragmenter:
 
         # Set residue name
         for atom in off_molecule.atoms:
-            if not hasattr(atom, metadata):
+            if not hasattr(atom, "metadata"):
                 atom.metadata = {}
             atom.metadata["residue_name"] = residue_name
 

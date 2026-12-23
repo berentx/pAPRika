@@ -560,15 +560,18 @@ def pool_release_across_tags(per_tag: dict[str, dict]) -> dict | None:
     returns a metadata dict (or None if fewer than 2 tags have release data).
     """
     eligible = [
-        t for t, r in per_tag.items()
+        t
+        for t, r in per_tag.items()
         if r.get("fe_release") is not None and r.get("sem_release") is not None
     ]
     if len(eligible) < 2:
         return None
 
     vals = np.array([float(per_tag[t]["fe_release"]) for t in eligible], dtype=float)
-    sems = np.array([max(float(per_tag[t]["sem_release"]), 1e-6) for t in eligible], dtype=float)
-    w = 1.0 / (sems ** 2)
+    sems = np.array(
+        [max(float(per_tag[t]["sem_release"]), 1e-6) for t in eligible], dtype=float
+    )
+    w = 1.0 / (sems**2)
     fe_pool = float(np.sum(w * vals) / np.sum(w))
     sem_ivw = float(1.0 / np.sqrt(np.sum(w)))
     # Empirical between-orientation SEM: sqrt(sample_var / k) (= |delta|/2 for k=2)
@@ -576,7 +579,10 @@ def pool_release_across_tags(per_tag: dict[str, dict]) -> dict | None:
     sem_pool = max(sem_ivw, sem_emp)
 
     raw_snapshot = {
-        t: {"fe_release": float(per_tag[t]["fe_release"]), "sem_release": float(per_tag[t]["sem_release"])}
+        t: {
+            "fe_release": float(per_tag[t]["fe_release"]),
+            "sem_release": float(per_tag[t]["sem_release"]),
+        }
         for t in eligible
     }
     for t in eligible:
@@ -711,7 +717,9 @@ def _orientation_averaged(
     # SEMs are available for covariance-aware Monte Carlo propagation.
     has_shared = bool(shared_phases) or bool(pooled_release)
     has_phase_sems = all(
-        "sem_release" in per_tag[t] and "sem_attach" in per_tag[t] and "sem_pull" in per_tag[t]
+        "sem_release" in per_tag[t]
+        and "sem_attach" in per_tag[t]
+        and "sem_pull" in per_tag[t]
         for t in kept
     )
     if has_shared and has_phase_sems:
@@ -741,7 +749,9 @@ def _orientation_averaged(
                 total += draw_cache[key]
             samples[:, j] = total
     else:
-        samples = rng.normal(loc=fes[None, :], scale=sems[None, :], size=(n_mc, len(kept)))
+        samples = rng.normal(
+            loc=fes[None, :], scale=sems[None, :], size=(n_mc, len(kept))
+        )
 
     # Numerically stable: shift by per-draw global max before summing
     z = -samples / kT  # (n_mc, n_kept)

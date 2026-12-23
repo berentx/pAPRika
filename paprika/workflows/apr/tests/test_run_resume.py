@@ -654,7 +654,9 @@ def test_stage_run_remd_retries_failed_equil_windows(tmp_path, monkeypatch):
     args = types.SimpleNamespace(tags=["ud"], window="all", ns=None)
 
     monkeypatch.setattr(run, "_seeding_mode", lambda _T: "shared")
-    monkeypatch.setattr(remd_mod, "ladder_windows", lambda _c, _t: ["p020", "p021", "p022"])
+    monkeypatch.setattr(
+        remd_mod, "ladder_windows", lambda _c, _t: ["p020", "p021", "p022"]
+    )
     remd_called = []
     monkeypatch.setattr(
         remd_mod, "run_tag_remd", lambda _c, tag, **_kw: remd_called.append(tag)
@@ -681,9 +683,7 @@ def test_stage_run_remd_retries_failed_equil_windows(tmp_path, monkeypatch):
 
     def all_fail(_cfg, jobs, _log_dir):
         pool_calls.append(list(jobs))
-        raise JobsFailed(
-            "all failed", [(f"{t}/{w}", 1, "log") for t, w in jobs]
-        )
+        raise JobsFailed("all failed", [(f"{t}/{w}", 1, "log") for t, w in jobs])
 
     monkeypatch.setattr(run, "run_equil_pool", all_fail)
     with pytest.raises(JobsFailed):
