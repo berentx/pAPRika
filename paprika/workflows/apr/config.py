@@ -67,7 +67,23 @@ class Config:
     host_resname: str = "MOL"
     guest_resname: str = "LIG"
 
-    # Anchor atom names
+    # Optional co-solute molecule that stays bound to the host while the guest
+    # is pulled (e.g. pre-bound cholesterol in a 2:1 CD:CHL capping APR,
+    # HG + H -> H2G, where host=CD1, cosolute=CHL, guest=CD2).
+    cosolute: Optional[str] = None
+    cosolute_resname: Optional[str] = None
+    cosolute_mol2: Optional[str] = None
+    cosolute_frcmod: Optional[str] = None
+    # Constant (λ-independent) upper-walls distance restraint between host COM
+    # and cosolute COM across attach/pull/release so the co-solute stays inside
+    # the host cavity when the pulled guest leaves. Choose cosolute_wall_distance_ang
+    # wide enough that U_wall == 0 in both bound (H2G) and unbound (HG + H) states.
+    cosolute_wall_enabled: bool = False
+    cosolute_wall_distance_ang: float = 7.0
+    cosolute_wall_k: float = 10.0
+
+    # Anchor atom names (g1/g2 also accept comma-separated atom names for
+    # geometric-centroid anchors, e.g. 7 ring carbons of a pulled cyclodextrin).
     h1: Optional[str] = None
     h2: Optional[str] = None
     h3: Optional[str] = None
@@ -132,6 +148,11 @@ class Config:
     # Must be 0: flat-bottom host dihedrals are not implemented correctly
     # (validation rejects > 0).
     host_fc_flat_width: float = 0.0
+    # Optional guest conformational (glycosidic dihedral) restraints for a
+    # macrocycle guest (e.g. a 2nd cyclodextrin pulled in a 2:1 APR). Ramped on
+    # during attach, held through pull, and released in bulk during release.
+    guest_conformational: bool = False
+    guest_fc: float = 6.0  # kcal/mol/rad² — used only if guest_conformational
 
     # Dummy geometry
     d0_ang: float = 6.0  # |z| of D1 from origin
@@ -410,6 +431,16 @@ class Config:
             errors.append("host_conformational must be true or false")
         elif self.host_conformational and not self.host_fc > 0:
             errors.append("host_conformational: true needs host_fc > 0")
+        if not isinstance(self.guest_conformational, bool):
+            errors.append("guest_conformational must be true or false")
+        elif self.guest_conformational and not self.guest_fc > 0:
+            errors.append("guest_conformational: true needs guest_fc > 0")
+        if self.host_resname == self.guest_resname:
+            errors.append(
+                f"host_resname and guest_resname must be distinct (both are "
+                f"{self.host_resname!r})"
+            )
+        errors += self._cosolute_errors()
         if self.host_axis not in HOST_AXES:
             errors.append(f"host_axis {self.host_axis!r} not in {list(HOST_AXES)}")
         if (
@@ -431,6 +462,32 @@ class Config:
         errors += self._ff_errors()
         if errors:
             raise ConfigError("invalid config:\n  - " + "\n  - ".join(errors))
+
+    def _cosolute_errors(self) -> list[str]:
+        errs = []
+        has_file = bool(self.cosolute)
+        has_rn = bool(self.cosolute_resname)
+        if has_file != has_rn:
+            errs.append("cosolute and cosolute_resname must be set together")
+        if (self.cosolute_mol2 is None) != (self.cosolute_frcmod is None):
+            errs.append("cosolute_mol2 and cosolute_frcmod must be set together")
+        if has_rn:
+            reserved = {self.host_resname, self.guest_resname, "DM1", "DM2", "DM3"}
+            if self.cosolute_resname in reserved:
+                errs.append(
+                    f"cosolute_resname {self.cosolute_resname!r} collides with "
+                    f"{sorted(reserved)}"
+                )
+        if not isinstance(self.cosolute_wall_enabled, bool):
+            errs.append("cosolute_wall_enabled must be true or false")
+        elif self.cosolute_wall_enabled:
+            if not has_rn:
+                errs.append("cosolute_wall_enabled: true requires cosolute_resname")
+            if not _is_positive_number(self.cosolute_wall_distance_ang):
+                errs.append("cosolute_wall_distance_ang must be a positive number (Å)")
+            if not _is_positive_number(self.cosolute_wall_k):
+                errs.append("cosolute_wall_k must be a positive number (kcal/mol/Å²)")
+        return errs
 
     def _beta_target_errors(self) -> list[str]:
         try:
@@ -784,11 +841,18 @@ class Config:
             raise ValueError(f"cannot tell the phase of window {window!r}")
         return float(getattr(self, key))
 
+    def cosolute_resnames(self) -> tuple[str, ...]:
+        """Tuple containing `cosolute_resname` if configured, else ()."""
+        return (self.cosolute_resname,) if self.cosolute_resname else ()
+
     def has_host_conformational(self) -> bool:
-        """THE gate for host conformational restraints and release windows:
-        both exist iff `host_conformational: true` (validate() then requires
-        host_fc > 0)."""
+        """Whether host conformational restraints are active."""
         return bool(self.host_conformational)
+
+    def has_conformational(self) -> bool:
+        """THE gate for conformational restraints and release windows:
+        release windows exist iff host_conformational or guest_conformational."""
+        return bool(self.host_conformational or self.guest_conformational)
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":

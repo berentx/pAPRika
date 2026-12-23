@@ -294,10 +294,10 @@ def stage_build_systems(cfg: Config, tag: str) -> None:
 
     n_built = 0
     for w in window_list:
-        if w.startswith("r") and not cfg.has_host_conformational():
+        if w.startswith("r") and not cfg.has_conformational():
             logger.info(
                 f"[{tag}] skipping system.xml for {w} "
-                f"(no host restraints — release contributes 0)"
+                f"(no conformational restraints — release contributes 0)"
             )
             continue
         d = T.windows_dir / w

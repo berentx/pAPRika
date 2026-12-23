@@ -170,11 +170,23 @@ def load_molecule(path: Path) -> Chem.Mol:
 
 
 def match_atom_names(
-    host_mol2: Path, guest_mol2: Path, complex_pdb: Path, out_pdb: Path
+    host_mol2: Path,
+    guest_mol2: Path,
+    complex_pdb: Path,
+    out_pdb: Path,
+    *,
+    host_resname: str | None = None,
+    guest_resname: str | None = None,
+    extra_templates: dict[str, Path] | None = None,
 ) -> None:
-    """Rename atoms in complex_pdb so host atoms match host_mol2's names and
-    guest atoms match guest_mol2's names. Uses RDKit MCS — works regardless
-    of input atom-name conventions."""
+    """Rename atoms in complex_pdb so each molecule's atoms match its
+    parametrized mol2 template's names. Uses RDKit MCS — works regardless
+    of input atom-name conventions.
+
+    When `host_resname` / `guest_resname` / `extra_templates` are supplied and
+    a fragment's PDB residue name matches one of them, that exact template is
+    used directly (required for 3-molecule complexes or identical host/guest
+    molecules such as 2:1 cyclodextrin systems)."""
     host_m = Chem.MolFromMol2Block(mol2_block_with_elements(host_mol2), removeHs=False)
     guest_m = Chem.MolFromMol2Block(
         mol2_block_with_elements(guest_mol2), removeHs=False
@@ -187,26 +199,53 @@ def match_atom_names(
     host_names_ref = mol2_atom_names(host_mol2)
     guest_names_ref = mol2_atom_names(guest_mol2)
 
+    by_resname: dict[str, tuple[Chem.Mol, list[str], bool]] = {}
+    if host_resname:
+        by_resname[host_resname] = (host_m, host_names_ref, True)
+    if guest_resname:
+        by_resname[guest_resname] = (guest_m, guest_names_ref, False)
+    for rn, m2 in (extra_templates or {}).items():
+        em = Chem.MolFromMol2Block(mol2_block_with_elements(m2), removeHs=False)
+        if em is None:
+            raise RuntimeError(f"RDKit failed to parse template {m2} for {rn!r}")
+        by_resname[rn] = (em, mol2_atom_names(m2), False)
+
     for frag in frags:
-        host_mcs = FindMCS(
-            [host_m, frag],
-            completeRingsOnly=True,
-            bondCompare=BondCompare.CompareAny,
-            timeout=2,
-        )
-        guest_mcs = FindMCS([guest_m, frag], timeout=2)
+        info0 = frag.GetAtomWithIdx(0).GetPDBResidueInfo()
+        frag_rn = info0.GetResidueName().strip() if info0 is not None else ""
+        if frag_rn and frag_rn in by_resname:
+            ref_m, ref_names, use_ring_mcs = by_resname[frag_rn]
+            if use_ring_mcs or frag.GetNumAtoms() >= 100:
+                mcs = FindMCS(
+                    [ref_m, frag],
+                    completeRingsOnly=True,
+                    bondCompare=BondCompare.CompareAny,
+                    timeout=2,
+                )
+            else:
+                mcs = FindMCS([ref_m, frag], timeout=2)
+            ref_match = ref_m.GetSubstructMatch(mcs.queryMol)
+            frag_match = frag.GetSubstructMatch(mcs.queryMol)
+        else:
+            host_mcs = FindMCS(
+                [host_m, frag],
+                completeRingsOnly=True,
+                bondCompare=BondCompare.CompareAny,
+                timeout=2,
+            )
+            guest_mcs = FindMCS([guest_m, frag], timeout=2)
 
-        host_match = host_m.GetSubstructMatch(host_mcs.queryMol)
-        guest_match = guest_m.GetSubstructMatch(guest_mcs.queryMol)
+            host_match = host_m.GetSubstructMatch(host_mcs.queryMol)
+            guest_match = guest_m.GetSubstructMatch(guest_mcs.queryMol)
 
-        is_host = len(host_match) > len(guest_match)
-        ref_m, ref_names, mcs = (
-            (host_m, host_names_ref, host_mcs)
-            if is_host
-            else (guest_m, guest_names_ref, guest_mcs)
-        )
-        ref_match = host_match if is_host else guest_match
-        frag_match = frag.GetSubstructMatch(mcs.queryMol)
+            is_host = len(host_match) > len(guest_match)
+            ref_m, ref_names, mcs = (
+                (host_m, host_names_ref, host_mcs)
+                if is_host
+                else (guest_m, guest_names_ref, guest_mcs)
+            )
+            ref_match = host_match if is_host else guest_match
+            frag_match = frag.GetSubstructMatch(mcs.queryMol)
 
         if len(frag_match) < frag.GetNumAtoms():
             logger.warning(

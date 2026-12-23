@@ -47,16 +47,15 @@ logger = logging.getLogger("equil")
 
 
 def _heavy_guest_indices(cfg: Config, struct: pmd.Structure) -> list[int]:
-    # Restrain only the GUEST heavy atoms during shared equilibration — this
-    # holds the guest in its bound pose while letting the HOST (αCD) relax
-    # freely. Previously host+guest were both restrained ("relax solvent
-    # only"), which left the αCD rigid going into the attach phase and biased
-    # the attach ΔG vs the validated paprika reference (which never
-    # positionally restrains the host).
+    # Restrain only the GUEST (+ optional co-solute) heavy atoms during shared
+    # equilibration — this holds the guest (and any co-solute) in the bound pose
+    # while letting the HOST relax freely under its 6 static orientation
+    # restraints.
+    keep = (cfg.guest_resname,) + cfg.cosolute_resnames()
     return [
         i
         for i, a in enumerate(struct.atoms)
-        if a.residue.name == cfg.guest_resname and a.atomic_number > 1
+        if a.residue.name in keep and a.atomic_number > 1
     ]
 
 

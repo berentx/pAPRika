@@ -43,6 +43,7 @@ from .build import (
 from .config import Config
 from .paths import paths
 from .restraints import (
+    setup_cosolute_wall_restraints,
     setup_guest_restraints,
     setup_host_conformational_restraints,
     setup_static_restraints,
@@ -54,16 +55,23 @@ logger = logging.getLogger("windows")
 # ── Anchor + restraint setup ──────────────────────────────────────────────────
 
 
+def _resolve_atom_indices(struct: pmd.Structure, mask: str) -> list[int]:
+    """Return global atom indices in `struct` matching `mask` (>= 1 atom)."""
+    from parmed.amber.mask import AmberMask
+
+    indices = list(AmberMask(struct, mask).Selected())
+    if len(indices) < 1:
+        raise RuntimeError(f"mask {mask!r} matched 0 atoms (need >= 1)")
+    return indices
+
+
 def _resolve_atom_idx(struct: pmd.Structure, mask: str) -> int:
     """Return the global atom index in `struct` matching `mask`.
 
     parmed slicing re-numbers atom.idx within the slice (starts at 0), so
     we can't naively use `struct[mask].atoms[0].idx`. Use AmberMask which
     walks the full structure."""
-    from parmed.amber.mask import AmberMask
-
-    selected = AmberMask(struct, mask).Selected()
-    indices = list(selected)
+    indices = _resolve_atom_indices(struct, mask)
     if len(indices) != 1:
         raise RuntimeError(f"mask {mask!r} matched {len(indices)} atoms (need 1)")
     return indices[0]
@@ -80,12 +88,11 @@ def host_anchor_mask(cfg: Config, structure: pmd.Structure, name: str) -> str:
 def window_schedule(cfg: Config):
     """(windows, attach_fractions, release_fractions) for the config.
 
-    Release windows (and host conformational restraints) exist iff
-    cfg.has_host_conformational()."""
+    Release windows exist iff cfg.has_conformational()."""
     attach_fractions = [float(x) / 100 for x in cfg.attach_fractions.split()]
     release_fractions = (
         [float(x) / 100 for x in cfg.release_fractions.split()][::-1]
-        if cfg.has_host_conformational()
+        if cfg.has_conformational()
         else []
     )
     windows = (
@@ -125,11 +132,12 @@ def anchor_masks(cfg: Config, tag: str, structure: pmd.Structure) -> dict:
 def build_static_restraints(
     cfg: Config, structure: pmd.Structure, masks: dict, windows
 ) -> list:
-    """The 6 static host-orientation restraints (targets from `structure`).
-    Shared by the shared equilibration (equil.py) and the windows so both
-    hold the host in the same frame."""
+    """The 6 static host-orientation restraints (targets from `structure`),
+    plus the optional constant co-solute retention wall restraint. Shared by
+    the shared equilibration (equil.py) and the windows so both hold the host
+    (and any co-solute) in the same frame."""
     m = masks
-    return setup_static_restraints(
+    static = setup_static_restraints(
         structure,
         list(windows),
         m["H1"],
@@ -143,10 +151,55 @@ def build_static_restraints(
         k_host_dist=cfg.k_host_static,
         k_host_angle=cfg.k_host_angle,
     )
+    if cfg.cosolute_wall_enabled and cfg.cosolute_resname:
+        static += setup_cosolute_wall_restraints(
+            structure,
+            f":{cfg.host_resname}",
+            f":{cfg.cosolute_resname}",
+            list(windows),
+            r_wall=cfg.cosolute_wall_distance_ang,
+            k_wall=cfg.cosolute_wall_k,
+        )
+        logger.info(
+            f"cosolute wall: :{cfg.host_resname}↔:{cfg.cosolute_resname} "
+            f"upper_walls r={cfg.cosolute_wall_distance_ang:.1f} Å "
+            f"k={cfg.cosolute_wall_k:.1f} kcal/mol/Å² (all phases, λ-independent)"
+        )
+    return static
+
+
+def _macrocycle_conformational_restraints(
+    structure,
+    res_mask: str,
+    pdb_out: Path,
+    windows,
+    attach_fractions,
+    release_fractions,
+    fc: float,
+):
+    """Detect 6–8 glucopyranose monomers on `res_mask` and return their
+    glycosidic dihedral conformational restraints."""
+    structure[res_mask].save(str(pdb_out), overwrite=True)
+    mol = Chem.MolFromPDBFile(str(pdb_out), removeHs=False)
+    monomers = mol.GetSubstructMatches(Chem.MolFromSmarts(GLUCOPYRANOSE))
+    if not (6 <= len(monomers) <= 8):
+        raise RuntimeError(
+            f"{res_mask}: expected 6–8 glucopyranose monomers, got {len(monomers)}"
+        )
+    return setup_host_conformational_restraints(
+        structure,
+        res_mask,
+        monomers,
+        mol,
+        list(windows),
+        attach_fractions,
+        release_fractions,
+        fc=fc,
+    )
 
 
 def _build_restraints_for_tag(cfg: Config, tag: str):
-    """Build static + host conformational + guest restraints for `tag`.
+    """Build static + host/guest conformational + guest restraints for `tag`.
 
     Returns (static, host_conf, guest, masks, windows, attach_frac, release_frac).
     Side effect: saves restraint JSONs under <tag>/windows/.
@@ -158,7 +211,6 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
     logger.info(f"[{tag}] restraint reference: aligned build pose (solvated.rst7)")
 
     windows, attach_fractions, release_fractions = window_schedule(cfg)
-    has_host_conf = cfg.has_host_conformational()
     pull_distances = cfg.pull_distances()
     logger.info(f"[{tag}] windows attach/pull/release = {windows}")
 
@@ -168,25 +220,25 @@ def _build_restraints_for_tag(cfg: Config, tag: str):
 
     static = build_static_restraints(cfg, structure, masks, windows)
     host_conf = []
-    if has_host_conf:
-        # Detect host monomers via SMARTS on the host residue as built.
-        host_pdb = T.complex_dir / "apr_host.pdb"
-        structure[host_mask].save(str(host_pdb), overwrite=True)
-        host_mol = Chem.MolFromPDBFile(str(host_pdb), removeHs=False)
-        monomers = host_mol.GetSubstructMatches(Chem.MolFromSmarts(GLUCOPYRANOSE))
-        if not (6 <= len(monomers) <= 8):
-            raise RuntimeError(
-                f"expected 6–8 glucopyranose monomers, got {len(monomers)}"
-            )
-        host_conf = setup_host_conformational_restraints(
+    if cfg.has_host_conformational():
+        host_conf += _macrocycle_conformational_restraints(
             structure,
             host_mask,
-            monomers,
-            host_mol,
-            list(windows),
+            T.complex_dir / "apr_host.pdb",
+            windows,
             attach_fractions,
             release_fractions,
             fc=cfg.host_fc,
+        )
+    if cfg.guest_conformational:
+        host_conf += _macrocycle_conformational_restraints(
+            structure,
+            f":{cfg.guest_resname}",
+            T.complex_dir / "apr_guest.pdb",
+            windows,
+            attach_fractions,
+            release_fractions,
+            fc=cfg.guest_fc,
         )
     target_list = pull_distances.tolist() if cfg.pull_schedule else None
     guest = setup_guest_restraints(
@@ -231,16 +283,16 @@ def _seed_pull_windows_by_translation(cfg: Config, tag: str, masks: dict) -> Non
     # Bound vacuum complex (host + guest + dummies), D1↔G1 == cfg.r0 by build.
     struct = pmd.load_file(str(T.vac_top), str(T.vac_rst7), structure=True)
     D1_idx = _resolve_atom_idx(struct, masks["D1"])
-    G1_idx = _resolve_atom_idx(struct, masks["G1"])
+    G1_indices = _resolve_atom_indices(struct, masks["G1"])
 
     coords0 = struct.coordinates.copy()
     d1 = coords0[D1_idx]
-    g1 = coords0[G1_idx]
+    g1 = coords0[G1_indices].mean(0)
     axis = g1 - d1
     r_bound = float(np.linalg.norm(axis))
     axis_unit = axis / r_bound
     logger.info(
-        f"[{tag}] translation seeding: D1 idx={D1_idx}, G1 idx={G1_idx}, "
+        f"[{tag}] translation seeding: D1 idx={D1_idx}, G1 idx={G1_indices}, "
         f"bound D1↔G1={r_bound:.2f} Å (config r0={cfg.r0})"
     )
 
@@ -349,11 +401,11 @@ def _farthest_waters(cfg: Config, win: pmd.Structure, box, n_strip: int) -> set:
         return set()
     L = np.asarray(box[:3], dtype=float)
     xyz = np.mod(win.coordinates, L)
+    solute_names = (cfg.host_resname,) + cfg.cosolute_resnames() + (cfg.guest_resname,)
     solute = [
         a.idx
         for a in win.atoms
-        if a.residue.name in (cfg.host_resname, cfg.guest_resname)
-        and a.atomic_number > 1
+        if a.residue.name in solute_names and a.atomic_number > 1
     ]
     waters = [r for r in win.residues if r.name in WATER_RESNAMES]
     oxy = [r.atoms[0].idx for r in waters]
@@ -429,9 +481,9 @@ def _seed_pull_windows_shared(cfg: Config, tag: str, masks: dict) -> None:
 
     struct = pmd.load_file(str(T.vac_top), str(T.vac_rst7), structure=True)
     D1_idx = _resolve_atom_idx(struct, masks["D1"])
-    G1_idx = _resolve_atom_idx(struct, masks["G1"])
+    G1_indices = _resolve_atom_indices(struct, masks["G1"])
     coords0 = struct.coordinates.copy()
-    axis = coords0[G1_idx] - coords0[D1_idx]
+    axis = coords0[G1_indices].mean(0) - coords0[D1_idx]
     r_bound = float(np.linalg.norm(axis))
     axis_unit = axis / r_bound
     guest_idx = [
@@ -527,7 +579,7 @@ def _stage_snapshots_for_other_phases(cfg: Config, tag: str) -> None:
         if not (d / "system.pdb").exists():
             shutil.copy(attach_src_pdb, d / "system.pdb")
             shutil.copy(attach_src_rst7, d / "system.rst7")
-    if cfg.has_host_conformational():
+    if cfg.has_conformational():
         for r in range(n_release):
             d = T.windows_dir / f"r{r:03d}"
             d.mkdir(parents=True, exist_ok=True)

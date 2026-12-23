@@ -12,6 +12,17 @@ complex: complex.pdb         # bound host-guest complex (any atom names)
 host_resname: MOL            # host residue name in the complex / topology
 guest_resname: LIG           # guest residue name (CHL → bundled Lipid21 cholesterol)
 
+# Optional co-solute molecule that stays bound to the host while the guest is
+# pulled (e.g. pre-bound cholesterol in a 2:1 CD:CHL capping APR: host=CD1,
+# cosolute=CHL, guest=CD2).
+cosolute: null               # co-solute molecule (.sdf / .mol2), or null
+cosolute_resname: null       # co-solute residue name in complex / topology (e.g. CHL)
+cosolute_mol2: null          # optional explicit co-solute mol2 override
+cosolute_frcmod: null        # optional explicit co-solute frcmod override
+cosolute_wall_enabled: false # constant upper-walls host_COM ↔ cosolute_COM restraint
+cosolute_wall_distance_ang: 7.0
+cosolute_wall_k: 10.0
+
 # Optional explicit parameters: when both mol2 and frcmod are set, skip
 # antechamber / fragmenter / bundled q4md and use these files as-is.
 host_mol2: null
@@ -97,6 +108,8 @@ host_conformational: true    # true = restrain the host's glycosidic dihedrals:
 host_fc: 6.0                 # their force constant (kcal/mol/rad²); used only
                              # when host_conformational is true
 host_fc_flat_width: 0.0      # must be 0 (flat-bottom not supported)
+guest_conformational: false  # true = restrain macrocycle guest glycosidic dihedrals
+guest_fc: 6.0                # their force constant (kcal/mol/rad²)
 
 # --- Geometry / solvation -----------------------------------------------------
 d0_ang: 6.0                  # |z| offset of dummy D1 from G1 (Å)

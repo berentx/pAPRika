@@ -80,21 +80,32 @@ def signed_d0(cfg: Config, tag: str) -> float:
 
 
 def leap_inputs(cfg: Config, P, dummy_dir: Path | None = None) -> LeapInputs:
-    """tleap inputs for this project's host/guest templates (+ dummies)."""
+    """tleap inputs for this project's host/guest (+ optional co-solute +
+    dummies) templates."""
+    templates = [
+        (
+            cfg.host_resname,
+            P.host_par_dir / "host.mol2",
+            P.host_par_dir / "host.frcmod",
+        ),
+        (
+            cfg.guest_resname,
+            P.guest_par_dir / "guest.mol2",
+            P.guest_par_dir / "guest.frcmod",
+        ),
+    ]
+    if cfg.cosolute_resname:
+        cos_dir = getattr(P, "cosolute_par_dir", None) or (P.root / "cosolute")
+        templates.append(
+            (
+                cfg.cosolute_resname,
+                cos_dir / "cosolute.mol2",
+                cos_dir / "cosolute.frcmod",
+            )
+        )
     return LeapInputs(
         gaff=cfg.gaff,
-        templates=[
-            (
-                cfg.host_resname,
-                P.host_par_dir / "host.mol2",
-                P.host_par_dir / "host.frcmod",
-            ),
-            (
-                cfg.guest_resname,
-                P.guest_par_dir / "guest.mol2",
-                P.guest_par_dir / "guest.frcmod",
-            ),
-        ],
+        templates=templates,
         dummy_dir=dummy_dir,
         extra_lines=route_leap_lines(cfg, P) + list(cfg.extra_leap_lines or []),
         water_model=cfg.water_model,
@@ -111,12 +122,23 @@ GUEST_AXIS_MIN_COS = 0.3
 G1_MAX_RADIAL_OFFSET = 1.5
 
 
+def _anchor_names(spec: str) -> list[str]:
+    """Parse a single atom name or comma-separated centroid atom names."""
+    return [n.strip() for n in str(spec).split(",") if n.strip()]
+
+
 def _zalign(
     cfg: Config, structure: pmd.Structure, g1_name: str, g2_name: str
 ) -> pmd.Structure:
-    G1 = f":{cfg.guest_resname}&@{g1_name}"
-    G2 = f":{cfg.guest_resname}&@{g2_name}"
-    return align.zalign(structure, G1, G2)
+    if len(_anchor_names(g1_name)) == 1 and len(_anchor_names(g2_name)) == 1:
+        G1 = f":{cfg.guest_resname}&@{g1_name}"
+        G2 = f":{cfg.guest_resname}&@{g2_name}"
+        return align.zalign(structure, G1, G2)
+    p1 = np.asarray(_atom_pos(cfg, structure, g1_name), dtype=float)
+    p2 = np.asarray(_atom_pos(cfg, structure, g2_name), dtype=float)
+    R = _rotation_to_z(p2 - p1)
+    structure.coordinates = (structure.coordinates - p1) @ R.T
+    return structure
 
 
 def _recenter_host_to_origin(
@@ -251,13 +273,28 @@ def check_g1_radial_offset(g1_pos, tag: str = "") -> float:
 def _atom_pos(
     cfg: Config, structure: pmd.Structure, atom_name: str, residue_name: str = ""
 ) -> tuple[float, float, float]:
-    """Return (xx, xy, xz) of the first atom matching name (and optional
-    residue name; defaults to cfg.guest_resname) in the structure."""
+    """Return (xx, xy, xz) of the atom (or geometric centroid of comma-separated
+    atom names) in `residue_name` (defaults to cfg.guest_resname)."""
     rn = residue_name or cfg.guest_resname
-    for a in structure.atoms:
-        if a.residue.name == rn and a.name == atom_name:
-            return (float(a.xx), float(a.xy), float(a.xz))
-    raise RuntimeError(f"atom {atom_name!r} not found in residue {rn!r}")
+    names = _anchor_names(atom_name)
+    if len(names) == 1:
+        for a in structure.atoms:
+            if a.residue.name == rn and a.name == names[0]:
+                return (float(a.xx), float(a.xy), float(a.xz))
+        raise RuntimeError(f"atom {atom_name!r} not found in residue {rn!r}")
+    want = set(names)
+    coords = [
+        [a.xx, a.xy, a.xz]
+        for a in structure.atoms
+        if a.residue.name == rn and a.name in want
+    ]
+    if len(coords) != len(names):
+        raise RuntimeError(
+            f"centroid anchor {atom_name!r} matched {len(coords)}/{len(names)} "
+            f"atoms in residue {rn!r}"
+        )
+    c = np.mean(coords, axis=0)
+    return (float(c[0]), float(c[1]), float(c[2]))
 
 
 def _flip_guest_180_about_x_at_origin(cfg: Config, structure: pmd.Structure) -> None:
@@ -277,12 +314,7 @@ def _flip_guest_180_about_x_at_origin(cfg: Config, structure: pmd.Structure) -> 
 
 
 def _guest_anchor_z(cfg: Config, structure: pmd.Structure, atom_name: str) -> float:
-    for a in structure.atoms:
-        if a.residue.name == cfg.guest_resname and a.name == atom_name:
-            return float(a.xz)
-    raise RuntimeError(
-        f"guest anchor {atom_name!r} not found in " f":{cfg.guest_resname}"
-    )
+    return _atom_pos(cfg, structure, atom_name)[2]
 
 
 def _add_dummy_stack(
@@ -457,9 +489,10 @@ def _compute_clearances(cfg: Config) -> tuple[float, float, float, dict]:
         raise RuntimeError("no vacuum complex found; run build first")
 
     s = pmd.load_file(str(ref_top), str(ref_rst), structure=True)
-    host_x, host_y, host_z = _heavy_extent(s, (cfg.host_resname,))
+    stationary = (cfg.host_resname,) + cfg.cosolute_resnames()
+    host_x, host_y, host_z = _heavy_extent(s, stationary)
     guest_x, guest_y, guest_z = _heavy_extent(s, (cfg.guest_resname,))
-    bound_x, bound_y, bound_z = _heavy_extent(s, (cfg.host_resname, cfg.guest_resname))
+    bound_x, bound_y, bound_z = _heavy_extent(s, stationary + (cfg.guest_resname,))
 
     max_R = float(cfg.r1)
     margin = float(cfg.margin_ang)
@@ -519,7 +552,9 @@ def solvate_window(
         box = target_box(cfg)
     # Per-window clearance so box_dim == solute_extent + 2*clearance == box.
     s = pmd.load_file(str(model_pdb), structure=True)
-    ex, ey, ez = _heavy_extent(s, (cfg.host_resname, cfg.guest_resname))
+    ex, ey, ez = _heavy_extent(
+        s, (cfg.host_resname,) + cfg.cosolute_resnames() + (cfg.guest_resname,)
+    )
     pad = (
         max(0.5, (box[0] - ex) / 2.0),
         max(0.5, (box[1] - ey) / 2.0),
@@ -591,7 +626,11 @@ SHARED_FRAME_JSON = "shared_frame.json"
 
 
 def solute_resnames(cfg: Config) -> tuple[str, ...]:
-    return (cfg.host_resname, cfg.guest_resname, "DM1", "DM2", "DM3")
+    return (
+        (cfg.host_resname,)
+        + cfg.cosolute_resnames()
+        + (cfg.guest_resname, "DM1", "DM2", "DM3")
+    )
 
 
 def guest_pull_centroids(cfg: Config, tag: str, structure: pmd.Structure):
@@ -599,19 +638,20 @@ def guest_pull_centroids(cfg: Config, tag: str, structure: pmd.Structure):
     by every pull target: the guest is rigidly translated along D1→G1 so
     D1↔G1 equals the target, exactly as the pull windows are seeded."""
     g1_name, _ = get_tag_anchors(cfg, tag)
+    g1_names = set(_anchor_names(g1_name))
     xyz = structure.coordinates
     d1 = [i for i, a in enumerate(structure.atoms) if a.residue.name == "DM1"]
     g1 = [
         i
         for i, a in enumerate(structure.atoms)
-        if a.residue.name == cfg.guest_resname and a.name == g1_name
+        if a.residue.name == cfg.guest_resname and a.name in g1_names
     ]
     guest = [
         i for i, a in enumerate(structure.atoms) if a.residue.name == cfg.guest_resname
     ]
-    if len(d1) != 1 or len(g1) != 1 or not guest:
+    if len(d1) != 1 or len(g1) != len(g1_names) or not guest:
         raise RuntimeError(f"[{tag}] cannot locate DM1 / G1 ({g1_name}) / guest")
-    axis = xyz[g1[0]] - xyz[d1[0]]
+    axis = xyz[g1].mean(0) - xyz[d1[0]]
     r_bound = float(np.linalg.norm(axis))
     unit_axis = axis / r_bound
     c0 = xyz[guest].mean(0)

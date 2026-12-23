@@ -21,6 +21,7 @@ class Paths:
     # Shared params (top level)
     host_par_dir: Path
     guest_par_dir: Path
+    cosolute_par_dir: Optional[Path] = None
 
     def tag(self, tag: str) -> "TagPaths":
         return TagPaths(self.root / tag)
@@ -96,4 +97,5 @@ def paths(cfg: Config, root: Optional[Path] = None) -> Paths:
         complex_pdb=cfg.input_path(cfg.complex),
         host_par_dir=root / "host",
         guest_par_dir=root / "guest",
+        cosolute_par_dir=root / "cosolute",
     )

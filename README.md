@@ -840,7 +840,7 @@ The experimental value is **−RTln(280∗10^3M)** = -7.44 kcal/mol.
 
 # APR Workflow CLI & Fovus Cloud Execution
 
-The config-driven OpenMM / cuPotential APR workflow (`paprika.workflows.apr`) supports explicit-solvent AsyncRE (`remd: true`), REST2 guest solute tempering (`rest2: true`), host conformational restraints, and automated Fovus cloud execution.
+The config-driven OpenMM / cuPotential APR workflow (`paprika.workflows.apr`) supports explicit-solvent AsyncRE (`remd: true`), REST2 solute tempering (`rest2: true`; guest, guest + host substituents or guest + whole host, ramped over the pull or from the attach phase), host conformational restraints, 2:1 complexes with a co-solute (`cosolute`), and automated Fovus cloud execution.
 
 ## Local Usage
 
@@ -856,6 +856,27 @@ python -m paprika.workflows.apr.cli run --gpu 0,1
 
 # 4. Compute per-tag ΔG and orientation-averaged binding free energy
 python -m paprika.workflows.apr.cli analysis
+```
+
+## REST2 variants
+
+REST2 (`rest2: true`, explicit solvent only) scales the interactions of a "hot" region by `s = T0 / T_eff` along the window ladder; `fe_rest2 = -∫<dU/ds> ds` is added to ΔG and reported separately. Two independent `config.yml` keys choose the variant:
+
+| Key | Value | Hot region / ramp |
+|---|---|---|
+| `rest2_hot_host` | `none` (default) | Guest only. |
+| | `substituents` | Guest + host atoms outside the glucopyranose units (the linking glucose O stays cold; bonded terms across the hot/cold boundary scale by √s). |
+| | `all` | Guest + every atom of `host_resname` (host–host × s, host–solvent × √s). |
+| `rest2_ramp_phase` | `pull` (default) | s = 1 at `p000`, up-ramp over the first `rest2_ramp_windows` pull windows, plateau, down-ramp to s = 1 at the last pull window. Needs ≥ 2·ramp + 3 pull windows. |
+| | `attach` | Up-ramp over the attach windows of the REMD ladder (`a000` at s = 1, `p000` already at the plateau), then plateau and down-ramp over the pull as above. Needs ≥ ramp + 1 pull windows; attach windows also record dU/ds and `fe_rest2` covers attach + pull. |
+
+Shared settings: `rest2_max_temp_K` (`auto` = two-ceiling rule from the hot-atom count, capped at 580 K, or a number), `rest2_ramp_windows` (default 5) and `rest2_spacing` (`linear-sqrt-s`). A larger hot region lowers the `auto` temperature. Each window's scale is stored in `<window>/rest2.json` and dU/ds per frame in `rest2_duds.dat`.
+
+```yaml
+rest2: true
+rest2_hot_host: substituents   # none | substituents | all
+rest2_ramp_phase: attach       # pull | attach
+rest2_max_temp_K: auto
 ```
 
 ## Fovus Cloud Workflow (`fovus`)

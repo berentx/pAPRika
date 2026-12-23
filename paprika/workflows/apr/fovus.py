@@ -64,6 +64,9 @@ INPUT_FIELDS = (
     "host_frcmod",
     "guest_mol2",
     "guest_frcmod",
+    "cosolute",
+    "cosolute_mol2",
+    "cosolute_frcmod",
 )
 
 LIGHT_DOWNLOAD_PATTERNS = (
@@ -319,7 +322,7 @@ def _copy_inputs_and_rewrite(
 
 def _copy_existing_state(src_dir: Path, task_dir: Path, cfg: Config) -> None:
     """Copy existing local parametrization/simulation state for resuming on Fovus."""
-    for name in ("host", "guest", "logs", *cfg.tags):
+    for name in ("host", "guest", "cosolute", "logs", *cfg.tags):
         src = src_dir / name
         if src.is_dir():
             shutil.copytree(src, task_dir / name, dirs_exist_ok=True)
