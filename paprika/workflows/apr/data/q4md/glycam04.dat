@@ -96,25 +96,25 @@ H2-CG-CG-HC   1    0.17          0.0             3.         Ethanol, after H1-CG
 H1-CG-CG-H1   1    0.17          0.0             3.         Ethanol
 H1-CG-CG-H2   1    0.17          0.0             3.         Ethanol
 HC-CG-CG-CG   1    0.10          0.0             3.         Propane
-H1-CG-CG-CG   1    0.15          0.0             3.         2-Dimethylbutanol
-H2-CG-CG-CG   1    0.15          0.0             3.         2-Dimethylbutanol
+H1-CG-CG-CG   1    0.15          0.0             3.         ref: 2-Dimethylbutanol
+H2-CG-CG-CG   1    0.15          0.0             3.         ref: 2-Dimethylbutanol
 HO-OH-CG-H1   1    0.18          0.0             3.         Methanol
 HO-OH-CG-CG   1    0.18          0.0             3.         Ethanol, Isopropanol
 CG-CG-CG-CG   1    0.45          0.0             1.         Butane
 OH-CG-CG-HC   1    0.05          0.0             3.         Tertbutanol
 OH-CG-CG-H1   1    0.05          0.0             3.         Tertbutanol
 OH-CG-CG-H2   1    0.05          0.0             3.         Tertbutanol
-OH-CG-CG-CG   1    0.10          0.0             3.         2,3-Dimethylbutanol
+OH-CG-CG-CG   1    0.10          0.0             3.         ref: 2,3-Dimethylbutanol
 OS-CG-CG-CG   1   -0.27          0.0             1.         Methylpropyl ether, Methyl 2-methylpropyl ether
 H1-CG-OS-CG   1    0.27          0.0             3.         Dimethyl ether, Isobutyl methyl ether, etc
 CG-OS-CG-CG   1    0.16          0.0             3.         Ethyl methyl ether, Isopropyl methyl ether
-OH-CG-CG-OH   1   -1.00          0.0            -1.         2,3-propanediol, 2-methyl-2,3-butanediol, etc
+OH-CG-CG-OH   1   -1.00          0.0            -1.         ref: 2,3-propanediol, 2-methyl-2,3-butanediol, etc
               1    0.95          0.0            -2.
               1    0.55          0.0             3.
 OH-CG-CG-OS   1   -1.10          0.0            -1.         Ether-Alcohols
               1    0.25          0.0             2.
 OS-CG-CG-OS   1    0.82          0.0             2.         DiEthers
-OS-CG-OS-CG   1    0.55        300.0            -1.         2,2-Dimethoxypropane
+OS-CG-OS-CG   1    0.55        300.0            -1.         ref: 2,2-Dimethoxypropane
               1    0.60          0.0            -2.
               1    0.20         60.0             3.
 H2-CG-OS-CG   1    0.60          0.0            -2.         Dimethoxymethane, after OS-CG-OS-CG
@@ -166,7 +166,7 @@ OS-CG-OS-CT   1    0.55        300.0            -1.         Protein Linkage: 2,2
               1    0.60          0.0            -2.
               1    0.20          0.0             3.
 CG-N -C -CT   1    0.00          0.0             2.         Protein Linkage: N-Methylethanamide, N-Isobutylethanamide
-OS-CY-OS-CG   1    2.40         90.0            -1.         1-Methoxy-1-Acetate THP - for sialic acid only!
+OS-CY-OS-CG   1    2.40         90.0            -1.         ref: 1-Methoxy-1-Acetate THP - for sialic acid only!
               1    1.90          0.0            -2.
               1   -0.40          0.0             3.
 OS-CY-CG-CG   1   -0.27          0.0             1.         Methylpropyl ether, Methyl 2-methylpropyl ether - for sialic acid only!
@@ -182,8 +182,8 @@ CY-OS-CG-CG   1    0.16          0.0             3.         Ethyl methyl ether, 
 CY-OS-CG-H1   1    0.27          0.0             3.         Dimethyl ether, Isobutyl methyl ether, etc - for sialic acid only!
 CY-CG-CG-CG   1    0.45          0.0             1.         Butane - for sialic acid only!
 CY-CG-CG-HC   1    0.10          0.0             3.         Propane - for sialic acid only!
-CY-CG-CG-H1   1    0.15          0.0             3.         2-Dimethylbutanol - for sialic acid only!
-CY-CG-CG-OH   1    0.10          0.0             3.         2,3-Dimethylbutanol - for sialic acid only!
+CY-CG-CG-H1   1    0.15          0.0             3.         ref: 2-Dimethylbutanol - for sialic acid only!
+CY-CG-CG-OH   1    0.10          0.0             3.         ref: 2,3-Dimethylbutanol - for sialic acid only!
 
 X -X -N -H           1.0         180.          2.           Parm94
 X -X -C -O          10.5         180.          2.           Parm94

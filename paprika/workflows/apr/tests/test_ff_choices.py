@@ -3,6 +3,7 @@ route resolution, parametrization wiring (RESP / OpenFF backends faked or
 skipped), tleap lines, `config` / `param` CLI and Fovus pinning."""
 
 import json
+import re
 import shutil
 from dataclasses import fields
 from pathlib import Path
@@ -197,6 +198,22 @@ def test_q4md_cd_leap_lines_and_water_protection(tmp_path, monkeypatch):
     assert hdr[-1] == "source leaprc.water.opc"
     # default routes add nothing
     assert leap_inputs(_cfg(), paths(_cfg())).extra_lines == []
+
+
+def test_glycam04_dihedral_comments_are_not_numbers():
+    """tleap reads a number after the periodicity of a dihedral line as SCEE
+    (then SCNB): a comment such as "2,3-Dimethylbutanol" silently scaled the
+    1-4 electrostatics of that dihedral by 1/2 instead of 1/1.2."""
+    dihedral = re.compile(
+        r"^\S\S ?-\S\S ?-\S\S ?-\S\S ?\s+\d+\s+[-\d.]+\s+[-\d.]+\s+[-\d.]+\s+(\S.*)$"
+    )
+    comments = [
+        m.group(1)
+        for m in map(dihedral.match, GLYCAM04_DAT.read_text().splitlines())
+        if m
+    ]
+    assert len(comments) > 30
+    assert not [c for c in comments if re.match(r"[-+.\d]", c)]
 
 
 def test_openff_route_leap_lines(tmp_path, monkeypatch):
