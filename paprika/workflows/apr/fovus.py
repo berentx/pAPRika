@@ -32,7 +32,7 @@ import yaml
 
 from ..common.leap import WATER_MODELS
 from ..common.openff_param import GLYCAM04_DAT
-from ..common.param import q4md_cd_leap_lines, resolve_guest_route
+from ..common.param import OPENFF_FORCEFIELDS, q4md_cd_leap_lines, resolve_guest_route
 from .config import FF_DEFAULTS, INTERNAL_FIELDS, Config
 
 logger = logging.getLogger("fovus")
@@ -255,6 +255,15 @@ def _pin_ff_routes(
 
     if custom & {"host_ff", "host_charge"}:
         pin("host")  # no-op for q4md_cd (explicit host_mol2/frcmod)
+        if cfg.host_ff in OPENFF_FORCEFIELDS and not (
+            cfg.host_mol2 and cfg.host_frcmod
+        ):
+            f = base / "host" / "leap_lines.json"
+            if not f.is_file():
+                raise FovusError(
+                    f"[{task_dir.name}] {f} not found; run `param` in {base} first"
+                )
+            lines += json.loads(f.read_text())
     if cfg.host_ff == "q4md_cd":
         lines += q4md_cd_leap_lines(f"{CONTAINER_TASK_DIR}/{GLYCAM04_DAT.name}")
         if not cfg.implicit:

@@ -57,19 +57,30 @@ GLUCOPYRANOSE = "O1C(O)CCCC1"
 
 # Force-field / charge choices (config keys host_ff, host_charge, guest_ff,
 # guest_charge). "auto" reproduces the historical routes.
-HOST_FFS = ("gaff2", "q4md_cd")
-HOST_CHARGES = ("auto", "am1bcc", "frag_resp", "joint_resp")
 OPENFF_SAGE = "openff-2.2.1"
-GUEST_FFS = ("auto", "lipid21", "gaff2", OPENFF_SAGE)
-GUEST_CHARGES = ("auto", "am1bcc", "resp", "elf10")
+OPENFF_FORCEFIELDS = {
+    "openff-2.2.1": "openff-2.2.1.offxml",
+    "openff-2.3.0": "openff-2.3.0.offxml",
+    "openff-3.0.0-rc1": "openff-3.0.0-rc1.offxml",
+    "openff-3.0.0": "openff-3.0.0.offxml",
+}
+OPENFF_FFS = tuple(OPENFF_FORCEFIELDS)
+HOST_FFS = ("gaff2", "q4md_cd", *OPENFF_FFS)
+HOST_CHARGES = ("auto", "am1bcc", "nagl", "elf10", "frag_resp", "joint_resp")
+HOST_FF_CHARGES = {
+    "gaff2": ("auto", "am1bcc", "frag_resp", "joint_resp"),
+    "q4md_cd": ("auto",),
+    **{ff: ("auto", "nagl", "elf10", "frag_resp", "joint_resp") for ff in OPENFF_FFS},
+}
+GUEST_FFS = ("auto", "lipid21", "gaff2", *OPENFF_FFS)
+GUEST_CHARGES = ("auto", "am1bcc", "resp", "elf10", "nagl")
 # guest_ff → allowed guest_charge values (first non-auto one is the default)
 GUEST_FF_CHARGES = {
     "auto": ("auto",),
     "lipid21": ("auto",),
     "gaff2": ("auto", "am1bcc", "resp"),
-    OPENFF_SAGE: ("auto", "elf10", "resp"),
+    **{ff: ("auto", "nagl", "elf10", "resp") for ff in OPENFF_FFS},
 }
-OPENFF_FORCEFIELDS = {OPENFF_SAGE: "openff-2.2.1.offxml"}
 
 # q4md-CD (GLYCAM04-typed) host: atom types tleap must know before the host
 # mol2 loads, then the Amber/GLYCAM parameter files the q4md frcmod builds on.
@@ -178,16 +189,26 @@ def resolve_host_route(cfg, host_path: Path) -> tuple[str, str | None]:
     """(route, charge) for the host.
 
     route: 'override' | 'q4md' (bundled β-CD) | 'fragmenter' | 'antechamber'
-    (the latter two decide atom NAMES as well); charge: None (taken from the
-    files) | 'q4md' | 'am1bcc' | 'frag_resp' | 'joint_resp'."""
+    | 'openff'; charge: None (taken from the files) | 'q4md' | 'am1bcc' |
+    'nagl' | 'elf10' | 'frag_resp' | 'joint_resp'."""
     if _has_override(cfg, "host"):
         return "override", None
-    if getattr(cfg, "host_ff", "gaff2") == "q4md_cd":
+    host_ff = getattr(cfg, "host_ff", "gaff2")
+    if host_ff == "q4md_cd":
         raise ValueError(
             "host_ff: q4md_cd needs the GLYCAM-typed q4md-CD files as "
             "host_mol2 / host_frcmod"
         )
     charge = getattr(cfg, "host_charge", "auto")
+    if host_ff in OPENFF_FORCEFIELDS:
+        if charge in ("frag_resp", "joint_resp"):
+            n = count_glucopyranose(load_molecule(Path(host_path)))
+            if n not in (6, 7, 8):
+                raise ValueError(
+                    f"host_charge: {charge} needs a cyclodextrin host (6-8 "
+                    f"glucopyranose monomers); {host_path} has {n}"
+                )
+        return "openff", ("nagl" if charge == "auto" else charge)
     if charge == "auto":
         route = detect_host_ff(host_path)
         return route, "q4md" if route == "q4md" else "am1bcc"
@@ -204,7 +225,7 @@ def resolve_host_route(cfg, host_path: Path) -> tuple[str, str | None]:
 def resolve_guest_route(cfg) -> tuple[str, str | None]:
     """(route, charge) for the guest. route: 'override' | 'lipid21' |
     'antechamber' (GAFF) | 'openff'; charge: None | 'am1bcc' | 'resp' |
-    'elf10'."""
+    'elf10' | 'nagl'."""
     if _has_override(cfg, "guest"):
         return "override", None
     ff = getattr(cfg, "guest_ff", "auto")
@@ -216,7 +237,18 @@ def resolve_guest_route(cfg) -> tuple[str, str | None]:
         return "lipid21", None
     if ff == "gaff2":
         return "antechamber", ("am1bcc" if charge == "auto" else charge)
-    return "openff", ("elf10" if charge == "auto" else charge)
+    default_q = "elf10" if ff == OPENFF_SAGE else "nagl"
+    return "openff", (default_q if charge == "auto" else charge)
+
+
+def _check_openff_backend(forcefield: str) -> str | None:
+    from . import openff_param
+
+    fn = openff_param.openff_backend_error
+    try:
+        return fn(forcefield)
+    except TypeError:
+        return fn()
 
 
 def param_backend_errors(cfg, P) -> list[str]:
@@ -229,18 +261,25 @@ def param_backend_errors(cfg, P) -> list[str]:
     guest_done = (P.guest_par_dir / "guest.mol2").exists() and (
         P.guest_par_dir / "guest.frcmod"
     ).exists()
+    host_ff = getattr(cfg, "host_ff", "gaff2")
     need_resp = (
         not host_done
         and not _has_override(cfg, "host")
         and getattr(cfg, "host_charge", "auto") in ("frag_resp", "joint_resp")
     )
+    if (
+        not host_done
+        and not _has_override(cfg, "host")
+        and host_ff in OPENFF_FORCEFIELDS
+    ):
+        reason = _check_openff_backend(OPENFF_FORCEFIELDS[host_ff])
+        if reason:
+            errs.append(f"host_ff: {host_ff}: {reason}")
     g_route, g_charge = resolve_guest_route(cfg)
     if not guest_done:
         need_resp = need_resp or g_charge == "resp"
         if g_route == "openff":
-            from .openff_param import openff_backend_error
-
-            reason = openff_backend_error()
+            reason = _check_openff_backend(OPENFF_FORCEFIELDS[cfg.guest_ff])
             if reason:
                 errs.append(f"guest_ff: {cfg.guest_ff}: {reason}")
     if need_resp:
@@ -254,11 +293,20 @@ def param_backend_errors(cfg, P) -> list[str]:
 
 def route_leap_lines(cfg, P) -> list[str]:
     """tleap lines the configured FF routes need, before cfg.extra_leap_lines:
-    q4md-CD atom types + parm99/glycam04, and the OpenFF guest's
-    addAtomTypes (guest/leap_lines.json written by parametrization)."""
+    q4md-CD atom types + parm99/glycam04, and any OpenFF host/guest
+    addAtomTypes (leap_lines.json written by parametrization)."""
     lines = []
-    if getattr(cfg, "host_ff", "gaff2") == "q4md_cd":
+    host_ff = getattr(cfg, "host_ff", "gaff2")
+    if host_ff == "q4md_cd":
         lines += q4md_cd_leap_lines()
+    elif not _has_override(cfg, "host") and host_ff in OPENFF_FORCEFIELDS:
+        f = P.host_par_dir / "leap_lines.json"
+        if not f.exists():
+            raise FileNotFoundError(
+                f"{f} not found: the OpenFF host template has not been built "
+                f"(run `init` or `param` first)"
+            )
+        lines += json.loads(f.read_text())
     if not _has_override(cfg, "guest") and resolve_guest_route(cfg)[0] == "openff":
         f = P.guest_par_dir / "leap_lines.json"
         if not f.exists():
@@ -391,14 +439,19 @@ def parametrize_host(cfg, P, host_path: Path, par_dir: Path) -> tuple[Path, Path
 
     route, charge = resolve_host_route(cfg, host_path)
     resp = charge in ("frag_resp", "joint_resp")
-    # RESP routes build the GAFF2 template (types, names, frcmod) with cheap
-    # Gasteiger charges, then splice the RESP charges into it.
-    tpl_dir = par_dir / "template" if resp else par_dir
+    # RESP and OpenFF routes build a cheap GAFF2 template (Gasteiger charges)
+    # first so host atom names stay identical to the AM1-BCC route.
+    needs_tpl = resp or route == "openff"
+    tpl_dir = par_dir / "template" if needs_tpl else par_dir
     tpl_mol2, tpl_frcmod = tpl_dir / "host.mol2", tpl_dir / "host.frcmod"
-    if route == "q4md":
+    name_route = route
+    if route == "openff":
+        n = count_glucopyranose(load_molecule(host_path))
+        name_route = "fragmenter" if n in (6, 7, 8) else "antechamber"
+    if name_route == "q4md":
         shutil.copy(P.data_dir / "q4md" / "host.q4md_charges.mol2", out_mol2)
         shutil.copy(P.data_dir / "q4md" / "host.frcmod", out_frcmod)
-    elif route == "fragmenter":
+    elif name_route == "fragmenter":
         from paprika.build.system.fragmenter import CyclodextrinFragmenter
 
         tpl_dir.mkdir(parents=True, exist_ok=True)
@@ -410,7 +463,7 @@ def parametrize_host(cfg, P, host_path: Path, par_dir: Path) -> tuple[Path, Path
                 output_frcmod=str(tpl_frcmod),
                 residue_name=cfg.host_resname,
                 atom_type=cfg.gaff,
-                charge_method="gas" if resp else "bcc",
+                charge_method="gas" if needs_tpl else "bcc",
                 work_dir=str(tpl_dir),
             )
     else:
@@ -422,9 +475,11 @@ def parametrize_host(cfg, P, host_path: Path, par_dir: Path) -> tuple[Path, Path
             resname=cfg.host_resname,
             gaff=cfg.gaff,
             pl=10,
+            charge_method="gas" if needs_tpl else "bcc",
         )
+    q = None
     if resp:
-        from .resp import cyclodextrin_resp, splice_mol2_charges
+        from .resp import cyclodextrin_resp
 
         mol = load_molecule(host_path)
         _check_same_atoms(mol, tpl_mol2)
@@ -436,6 +491,27 @@ def parametrize_host(cfg, P, host_path: Path, par_dir: Path) -> tuple[Path, Path
             n_confs=int(getattr(cfg, "resp_conformers", 5)),
             gpus=list(cfg.cuda_gpus or []) or None,
         )
+    if route == "openff":
+        from .openff_param import openff_template
+
+        mol = load_molecule(host_path)
+        _check_same_atoms(mol, tpl_mol2)
+        out = openff_template(
+            mol,
+            mol2_atom_names(tpl_mol2),
+            cfg.host_resname,
+            par_dir,
+            charges=q,
+            forcefield=OPENFF_FORCEFIELDS[cfg.host_ff],
+            prefix="host",
+        )
+        if out["warnings"]:
+            (par_dir / "openff_warnings.txt").write_text(
+                "\n".join(out["warnings"]) + "\n"
+            )
+    elif resp:
+        from .resp import splice_mol2_charges
+
         shutil.copy(tpl_frcmod, out_frcmod)
         splice_mol2_charges(tpl_mol2, out_mol2, q, Chem.GetFormalCharge(mol))
     logger.info(f"host params written ({route}, {charge}): {out_mol2}")
@@ -524,8 +600,14 @@ def parametrize_guest(cfg, P, guest_path: Path, par_dir: Path) -> tuple[Path, Pa
             shutil.copy(tpl_frcmod, out_frcmod)
             splice_mol2_charges(tpl_mol2, out_mol2, q, Chem.GetFormalCharge(mol))
         else:
-            from .openff_param import openff_template
+            from .openff_param import mol2_atom_types, openff_template, reserved_types
 
+            # Avoid colliding with any custom atom types already allocated for
+            # the host (e.g. when both host and guest use OpenFF).
+            extra_reserved = None
+            host_mol2 = P.host_par_dir / "host.mol2"
+            if host_mol2.exists():
+                extra_reserved = reserved_types() | mol2_atom_types(host_mol2)
             out = openff_template(
                 mol,
                 mol2_atom_names(tpl_mol2),
@@ -534,6 +616,7 @@ def parametrize_guest(cfg, P, guest_path: Path, par_dir: Path) -> tuple[Path, Pa
                 charges=q,
                 forcefield=OPENFF_FORCEFIELDS[cfg.guest_ff],
                 prefix="guest",
+                reserved=extra_reserved,
             )
             if out["warnings"]:
                 (par_dir / "openff_warnings.txt").write_text(

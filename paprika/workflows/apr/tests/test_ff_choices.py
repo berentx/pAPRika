@@ -70,6 +70,8 @@ def test_old_config_without_ff_keys_loads(tmp_path):
     [
         ({"host_ff": "amber"}, "host_ff"),
         ({"host_charge": "resp"}, "host_charge"),
+        ({"host_ff": "gaff2", "host_charge": "nagl"}, "host_ff gaff2"),
+        ({"host_ff": "openff-2.3.0", "host_charge": "am1bcc"}, "openff-2.3.0"),
         ({"host_ff": "q4md_cd"}, "host_mol2 and host_frcmod"),
         (
             {
@@ -84,7 +86,13 @@ def test_old_config_without_ff_keys_loads(tmp_path):
         ({"guest_charge": "resp"}, "not valid with guest_ff auto"),
         ({"guest_ff": "lipid21", "guest_charge": "am1bcc"}, "guest_ff lipid21"),
         ({"guest_ff": "gaff2", "guest_charge": "elf10"}, "guest_ff gaff2"),
+        ({"guest_ff": "gaff2", "guest_charge": "nagl"}, "guest_ff gaff2"),
         ({"guest_ff": "openff-2.2.1", "guest_charge": "am1bcc"}, "openff-2.2.1"),
+        ({"guest_ff": "openff-2.3.0", "guest_charge": "am1bcc"}, "openff-2.3.0"),
+        (
+            {"guest_ff": "openff-3.0.0-rc1", "guest_charge": "am1bcc"},
+            "openff-3.0.0-rc1",
+        ),
         ({"resp_conformers": 0}, "resp_conformers"),
         ({"resp_conformers": True}, "resp_conformers"),
         ({"resp_backend": "gaussian"}, "resp_backend"),
@@ -102,12 +110,26 @@ def test_ff_validation_errors(kw, msg):
         {"host_charge": "frag_resp", "resp_backend": "psi4", "resp_conformers": 3},
         {"host_charge": "joint_resp"},
         {"host_ff": "q4md_cd", "host_mol2": "h.mol2", "host_frcmod": "h.frcmod"},
+        {"host_ff": "openff-2.2.1"},
+        {"host_ff": "openff-2.3.0"},
+        {"host_ff": "openff-2.3.0", "host_charge": "nagl"},
+        {"host_ff": "openff-2.3.0", "host_charge": "frag_resp"},
+        {"host_ff": "openff-3.0.0-rc1"},
+        {"host_ff": "openff-3.0.0-rc1", "host_charge": "nagl"},
+        {"host_ff": "openff-3.0.0"},
         {"guest_ff": "lipid21"},
         {"guest_ff": "gaff2"},
         {"guest_ff": "gaff2", "guest_charge": "resp"},
         {"guest_ff": "openff-2.2.1"},
         {"guest_ff": "openff-2.2.1", "guest_charge": "elf10"},
+        {"guest_ff": "openff-2.2.1", "guest_charge": "nagl"},
         {"guest_ff": "openff-2.2.1", "guest_charge": "resp"},
+        {"guest_ff": "openff-2.3.0"},
+        {"guest_ff": "openff-2.3.0", "guest_charge": "nagl"},
+        {"guest_ff": "openff-2.3.0", "guest_charge": "resp"},
+        {"guest_ff": "openff-3.0.0-rc1"},
+        {"guest_ff": "openff-3.0.0-rc1", "guest_charge": "nagl"},
+        {"guest_ff": "openff-3.0.0", "guest_charge": "nagl"},
     ],
 )
 def test_ff_valid_combinations(kw):
@@ -132,8 +154,22 @@ def test_host_routes(tmp_path):
         "antechamber",
         "am1bcc",
     )
+    assert param.resolve_host_route(_cfg(host_ff="openff-2.3.0"), Q4MD) == (
+        "openff",
+        "nagl",
+    )
+    assert param.resolve_host_route(
+        _cfg(host_ff="openff-3.0.0-rc1", host_charge="nagl"), CHL
+    ) == ("openff", "nagl")
+    assert param.resolve_host_route(
+        _cfg(host_ff="openff-2.3.0", host_charge="frag_resp"), Q4MD
+    ) == ("openff", "frag_resp")
     with pytest.raises(ValueError, match="cyclodextrin"):
         param.resolve_host_route(_cfg(host_charge="frag_resp"), CHL)
+    with pytest.raises(ValueError, match="cyclodextrin"):
+        param.resolve_host_route(
+            _cfg(host_ff="openff-2.3.0", host_charge="frag_resp"), CHL
+        )
     ov = _cfg(host_charge="frag_resp", host_mol2="a.mol2", host_frcmod="a.frcmod")
     assert param.resolve_host_route(ov, Q4MD) == ("override", None)
 
@@ -144,7 +180,11 @@ def test_guest_routes():
     assert r(_cfg(guest_ff="gaff2", guest_resname="CHL")) == ("antechamber", "am1bcc")
     assert r(_cfg(guest_ff="gaff2", guest_charge="resp")) == ("antechamber", "resp")
     assert r(_cfg(guest_ff="openff-2.2.1")) == ("openff", "elf10")
+    assert r(_cfg(guest_ff="openff-2.2.1", guest_charge="nagl")) == ("openff", "nagl")
     assert r(_cfg(guest_ff="openff-2.2.1", guest_charge="resp")) == ("openff", "resp")
+    assert r(_cfg(guest_ff="openff-2.3.0")) == ("openff", "nagl")
+    assert r(_cfg(guest_ff="openff-3.0.0-rc1")) == ("openff", "nagl")
+    assert r(_cfg(guest_ff="openff-3.0.0", guest_charge="resp")) == ("openff", "resp")
     ov = _cfg(guest_ff="openff-2.2.1", guest_mol2="g.mol2", guest_frcmod="g.frcmod")
     assert r(ov) == ("override", None)
 
@@ -454,6 +494,28 @@ def test_fovus_pins_openff_guest_and_resp_host(tmp_path):
     cfg = Config.from_yaml(task / "config.yml")
     cfg.validate()
     assert not cfg.has_custom_ff()
+
+
+def test_fovus_pins_openff_host_and_guest(tmp_path):
+    proj = _project(
+        tmp_path / "proj",
+        {"host_ff": "openff-2.3.0", "guest_ff": "openff-3.0.0-rc1"},
+    )
+    for which in ("host", "guest"):
+        (proj / which).mkdir()
+        (proj / which / f"{which}.mol2").write_text(f"{which} mol2\n")
+        (proj / which / f"{which}.frcmod").write_text(f"{which} frcmod\n")
+    with pytest.raises(FovusError, match="host/leap_lines.json"):
+        prepare_job([proj], tmp_path / "out0")
+    h_lines = ['addAtomTypes { { "c7" "C" "sp3" } }']
+    g_lines = ['addAtomTypes { { "c8" "C" "sp3" } }']
+    (proj / "host" / "leap_lines.json").write_text(json.dumps(h_lines))
+    (proj / "guest" / "leap_lines.json").write_text(json.dumps(g_lines))
+    task, data = _staged(prepare_job([proj], tmp_path / "out"))
+    assert not FF_KEYS & set(data)
+    assert data["extra_leap_lines"] == h_lines + g_lines
+    assert (task / "host.param.mol2").read_text() == "host mol2\n"
+    assert (task / "guest.param.mol2").read_text() == "guest mol2\n"
 
 
 def test_fovus_q4md_cd_glycam_and_water_lines(tmp_path):

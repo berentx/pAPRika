@@ -51,6 +51,9 @@ def test_reserved_types_include_bundled_glycam_and_static():
     r = op.reserved_types()
     assert {"OW", "HW"} <= r  # water types are always reserved
     assert "CG" in r  # glycam04 (bundled)
+    # 2-char chemical element symbols must be reserved so tleap never maps a
+    # carbon type like 'Cl' to ATOMIC_NUMBER=17
+    assert {"Cl", "Ca", "Na", "Os", "He"} <= r
 
 
 # ── prmtop → tleap round trip (no OpenFF needed) ─────────────────────────────
@@ -263,9 +266,11 @@ CHOLESTEROL = (
 )
 
 
-def _openff_case(tmp_path, smiles, charges=None):
+def _openff_case(tmp_path, smiles, charges=None, forcefield=op.DEFAULT_FORCEFIELD):
     m = _rdmol(smiles)
-    tpl = op.openff_template(m, _names(m), "LIG", tmp_path, charges=charges)
+    tpl = op.openff_template(
+        m, _names(m), "LIG", tmp_path, charges=charges, forcefield=forcefield
+    )
     prm, _ = _build_template(tmp_path, tpl, extra=["source leaprc.lipid21"])
     work = tmp_path / "openff"
     e_ic = _energy(work / "interchange.prmtop", work / "interchange.inpcrd")
@@ -277,7 +282,8 @@ def _openff_case(tmp_path, smiles, charges=None):
 @needs_openff
 def test_openff_cholesterol_matches_interchange(tmp_path):
     """27 carbons fit the free type pool (types are merged where parameters
-    allow) and the tleap topology reproduces the Interchange energy."""
+    allow), no carbon gets mis-typed as an element symbol like 'Cl' (Z=17),
+    and the tleap topology reproduces the Interchange energy."""
     from rdkit import Chem
 
     m, tpl, prm, e_ic, e_tl = _openff_case(tmp_path, CHOLESTEROL)
@@ -289,9 +295,39 @@ def test_openff_cholesterol_matches_interchange(tmp_path):
     import parmed as pmd
 
     s = pmd.load_file(str(prm))
+    assert [a.atomic_number for a in s.atoms] == [
+        a.GetAtomicNum() for a in m.GetAtoms()
+    ]
     assert sum(a.charge for a in s.atoms) == pytest.approx(
         Chem.GetFormalCharge(m), abs=1e-4
     )
+    np.testing.assert_allclose(
+        [a.charge for a in s.atoms], tpl["meta"]["charges"], atol=2e-6
+    )
+
+
+@needs_amber
+@pytest.mark.parametrize("ff", ["openff-2.3.0.offxml", "openff-3.0.0-rc1.offxml"])
+def test_openff_23_and_30_native_nagl_cholesterol(tmp_path, ff):
+    """Sage 2.3.0 and Rosemary 3.0.0-rc1 use their built-in NAGLCharges
+    handler and round-trip through tleap cleanly with exact atomic numbers."""
+    if op.openff_backend_error(ff) is not None:
+        pytest.skip(f"{ff} not available in OpenFF backend")
+    import parmed as pmd
+
+    m, tpl, prm, e_ic, e_tl = _openff_case(tmp_path, CHOLESTEROL, forcefield=ff)
+    assert e_tl == pytest.approx(e_ic, abs=0.05)
+    assert tpl["meta"]["forcefield"] == ff
+    assert (
+        "gnn" in tpl["meta"]["charge_model"].lower()
+        or "nagl" in tpl["meta"]["charge_model"].lower()
+    )
+    n_bih, n_h = _bih(prm)
+    assert n_bih == n_h
+    s = pmd.load_file(str(prm))
+    assert [a.atomic_number for a in s.atoms] == [
+        a.GetAtomicNum() for a in m.GetAtoms()
+    ]
     np.testing.assert_allclose(
         [a.charge for a in s.atoms], tpl["meta"]["charges"], atol=2e-6
     )

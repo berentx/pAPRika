@@ -209,12 +209,23 @@ def compose(
         raise ValueError("; ".join(errs))
     host_route, host_q = resolve_host_route(ff, host)
     guest_route, guest_q = resolve_guest_route(ff)
-    # OpenFF guests keep antechamber's atom names
+    # OpenFF hosts/guests keep the fragmenter / antechamber atom names
+    if host_route == "openff":
+        from ..common.atom_names import load_molecule
+        from ..common.param import count_glucopyranose
+
+        h_names_route = (
+            "fragmenter"
+            if count_glucopyranose(load_molecule(host)) in (6, 7, 8)
+            else "antechamber"
+        )
+    else:
+        h_names_route = host_route
     names_route = "antechamber" if guest_route == "openff" else guest_route
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        h_names = pipeline_names_mol2(host_mol2 or host, host_route, tmp, "host")
+        h_names = pipeline_names_mol2(host_mol2 or host, h_names_route, tmp, "host")
         (h1, h2, h3), n_mono = detect_host_anchors(h_names)
         g_names = pipeline_names_mol2(guest_mol2 or guest, names_route, tmp, "guest")
         g1, g2 = detect_guest_anchors(g_names)

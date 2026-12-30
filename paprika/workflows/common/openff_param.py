@@ -60,8 +60,10 @@ def run_interchange(sdf, out_dir, forcefield=DEFAULT_FORCEFIELD, charges=None):
     `forcefield`; write interchange.{prmtop,inpcrd} and interchange.json
     (charges, vacuum single-point energy in kcal/mol) into `out_dir`.
 
-    `charges`: None → NAGL GNN AM1-BCC-ELF10; else a list of partial charges
-    (e) in the SDF's atom order."""
+    `charges`: None → use the force field's native NAGLCharges handler when
+    present (Sage 2.3+ / Rosemary 3.0+), else NAGL GNN AM1-BCC-ELF10
+    (``NAGL_MODEL``, Sage 2.2.1); else a list of partial charges (e) in the
+    SDF's atom order."""
     import numpy as np
     import openmm
     import openmm.unit as omm_unit
@@ -72,16 +74,22 @@ def run_interchange(sdf, out_dir, forcefield=DEFAULT_FORCEFIELD, charges=None):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     mol = Molecule.from_file(str(sdf), allow_undefined_stereo=True)
-    if charges is None:
-        mol.assign_partial_charges(NAGL_MODEL)
-    else:
+    ff = ForceField(forcefield)
+    if charges is not None:
         q = np.asarray(charges, dtype=float)
         if q.shape != (mol.n_atoms,):
             raise ValueError(f"{len(q)} charges for {mol.n_atoms} atoms")
         mol.partial_charges = q * unit.elementary_charge
-    ic = Interchange.from_smirnoff(
-        ForceField(forcefield), [mol], charge_from_molecules=[mol]
-    )
+        ic = Interchange.from_smirnoff(ff, [mol], charge_from_molecules=[mol])
+        charge_model = "user"
+    elif "NAGLCharges" in ff.registered_parameter_handlers:
+        ic = Interchange.from_smirnoff(ff, [mol])
+        nh = ff.get_parameter_handler("NAGLCharges")
+        charge_model = str(getattr(nh, "model_file", "NAGLCharges"))
+    else:
+        mol.assign_partial_charges(NAGL_MODEL)
+        ic = Interchange.from_smirnoff(ff, [mol], charge_from_molecules=[mol])
+        charge_model = NAGL_MODEL
     ic.to_prmtop(str(out_dir / "interchange.prmtop"))
     ic.to_inpcrd(str(out_dir / "interchange.inpcrd"))
     system = ic.to_openmm(combine_nonbonded_forces=True)
@@ -92,10 +100,15 @@ def run_interchange(sdf, out_dir, forcefield=DEFAULT_FORCEFIELD, charges=None):
     )
     ctx.setPositions(ic.positions.to_openmm())
     energy = ctx.getState(getEnergy=True).getPotentialEnergy()
+    nb = [f for f in system.getForces() if isinstance(f, openmm.NonbondedForce)][0]
+    out_charges = [
+        float(nb.getParticleParameters(i)[0].value_in_unit(omm_unit.elementary_charge))
+        for i in range(mol.n_atoms)
+    ]
     meta = {
         "forcefield": forcefield,
-        "charge_model": "user" if charges is not None else NAGL_MODEL,
-        "charges": [float(x) for x in mol.partial_charges.m_as(unit.elementary_charge)],
+        "charge_model": charge_model,
+        "charges": out_charges,
         "energy_kcal": energy.value_in_unit(omm_unit.kilocalories_per_mole),
     }
     (out_dir / "interchange.json").write_text(json.dumps(meta, indent=2))
@@ -128,9 +141,17 @@ def _openff_importable() -> bool:
     return True
 
 
-def openff_backend_error() -> str | None:
-    """None if OpenFF parametrization can run here, else the reason."""
+def openff_backend_error(forcefield: str | None = None) -> str | None:
+    """None if OpenFF parametrization (and optional `forcefield` .offxml) can
+    run here, else the reason."""
     if _openff_importable():
+        if forcefield:
+            try:
+                from openff.toolkit import ForceField
+
+                ForceField(forcefield)
+            except Exception as e:
+                return f"force field {forcefield!r} could not be loaded: {e}"
         return None
     py = os.environ.get(OPENFF_PYTHON_ENV)
     if not py:
@@ -140,13 +161,13 @@ def openff_backend_error() -> str | None:
             "openff-toolkit openff-interchange openff-nagl) or set "
             f"${OPENFF_PYTHON_ENV} to the python of an environment that has them"
         )
-    probe = subprocess.run(
-        [py, "-I", "-c", "import openff.interchange, openff.nagl, openff.toolkit"],
-        capture_output=True,
-        text=True,
-    )
+    snippet = "import openff.interchange, openff.nagl, openff.toolkit"
+    if forcefield:
+        snippet += f"; openff.toolkit.ForceField({forcefield!r})"
+    probe = subprocess.run([py, "-I", "-c", snippet], capture_output=True, text=True)
     if probe.returncode != 0:
-        return f"${OPENFF_PYTHON_ENV}={py} cannot import OpenFF: {probe.stderr[-500:]}"
+        what = f"load {forcefield!r}" if forcefield else "import OpenFF"
+        return f"${OPENFF_PYTHON_ENV}={py} cannot {what}: {probe.stderr[-500:]}"
     return None
 
 
@@ -201,10 +222,93 @@ TYPE_SUFFIXES = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 # (AmberTools dat/leap/parm) and the bundled glycam04.dat (q4md-CD hosts).
 _PARM_FILES = ("gaff.dat", "gaff2.dat", "lipid21.dat", "parm99.dat", "parm10.dat")
 _PARM_GLOBS = ("frcmod.ions*", "frcmod.tip*", "frcmod.opc*", "frcmod.spce")
-_STATIC_RESERVED = {"OW", "HW", "EP", "Na+", "Cl-", "K+", "Li+"}
+# Also reserve 2-character chemical element symbols so tleap never maps a
+# synthesized atom type (e.g. 'Cl' for a carbon atom) to the wrong built-in
+# ATOMIC_NUMBER in prmtop.
+_ELEMENT_SYMBOLS_2CHAR = {
+    "Ba",
+    "Be",
+    "Bh",
+    "Bi",
+    "Bk",
+    "Br",
+    "Ca",
+    "Cd",
+    "Ce",
+    "Cf",
+    "Cl",
+    "Cm",
+    "Cn",
+    "Co",
+    "Cr",
+    "Cs",
+    "Cu",
+    "Fe",
+    "Fl",
+    "Fm",
+    "Fr",
+    "He",
+    "Hf",
+    "Hg",
+    "Ho",
+    "Hs",
+    "In",
+    "Ir",
+    "Na",
+    "Nb",
+    "Nd",
+    "Ne",
+    "Nh",
+    "Ni",
+    "No",
+    "Np",
+    "Og",
+    "Os",
+    "Pa",
+    "Pb",
+    "Pd",
+    "Pm",
+    "Po",
+    "Pr",
+    "Pt",
+    "Pu",
+    "Sb",
+    "Sc",
+    "Se",
+    "Sg",
+    "Si",
+    "Sm",
+    "Sn",
+    "Sr",
+}
+_STATIC_RESERVED = {
+    "OW",
+    "HW",
+    "EP",
+    "Na+",
+    "Cl-",
+    "K+",
+    "Li+",
+} | _ELEMENT_SYMBOLS_2CHAR
 GLYCAM04_DAT = (
     Path(__file__).resolve().parents[1] / "apr" / "data" / "q4md" / "glycam04.dat"
 )
+
+
+def mol2_atom_types(mol2_path: Path) -> set[str]:
+    """Return the set of atom-type strings (column 6) in a TRIPOS mol2 file."""
+    out: set[str] = set()
+    in_atoms = False
+    for ln in Path(mol2_path).read_text(errors="replace").splitlines():
+        s = ln.strip()
+        if s.startswith("@<TRIPOS>"):
+            in_atoms = s == "@<TRIPOS>ATOM"
+            continue
+        if in_atoms and s:
+            parts = s.split()
+            if len(parts) >= 6:
+                out.add(parts[5])
+    return out
 
 
 def _amber_parm_dir():
@@ -659,10 +763,12 @@ def openff_template(
     charges=None,
     forcefield: str = DEFAULT_FORCEFIELD,
     prefix: str = "guest",
+    reserved=None,
 ) -> dict:
     """OpenFF tleap template for an RDKit molecule (explicit H, 3D; atom
     order kept): Interchange → prmtop → `prefix`.mol2/.frcmod +
-    leap_lines.json in `out_dir`. `charges` None → NAGL AM1-BCC-ELF10."""
+    leap_lines.json in `out_dir`. `charges` None → native NAGLCharges (Sage
+    2.3+ / Rosemary 3.0+) or NAGL AM1-BCC-ELF10 (Sage 2.2.1)."""
     from rdkit import Chem
 
     out_dir = Path(out_dir)
@@ -681,6 +787,7 @@ def openff_template(
         resname,
         rdmol=rdmol,
         prefix=prefix,
+        reserved=reserved,
     )
     out["meta"] = meta
     for w in out["warnings"]:

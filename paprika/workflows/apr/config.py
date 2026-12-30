@@ -19,7 +19,13 @@ import yaml
 from ..common.engine import ENGINES, cupotential_import_error
 from ..common.leap import WATER_MODELS
 from ..common.openmm_run import PLATFORMS
-from ..common.param import GUEST_FF_CHARGES, GUEST_FFS, HOST_CHARGES, HOST_FFS
+from ..common.param import (
+    GUEST_FF_CHARGES,
+    GUEST_FFS,
+    HOST_CHARGES,
+    HOST_FF_CHARGES,
+    HOST_FFS,
+)
 from ..common.resp import RESP_BACKENDS
 
 try:
@@ -550,7 +556,7 @@ class Config:
             errs.append(f"host_ff {self.host_ff!r} not in {list(HOST_FFS)}")
         if self.host_charge not in HOST_CHARGES:
             errs.append(f"host_charge {self.host_charge!r} not in {list(HOST_CHARGES)}")
-        if self.host_ff == "q4md_cd":
+        elif self.host_ff == "q4md_cd":
             if not (self.host_mol2 and self.host_frcmod):
                 errs.append(
                     "host_ff: q4md_cd needs the GLYCAM-typed q4md-CD host files "
@@ -561,6 +567,14 @@ class Config:
                     "host_ff: q4md_cd takes its charges from host_mol2; "
                     "host_charge must be auto"
                 )
+        elif (
+            self.host_ff in HOST_FF_CHARGES
+            and self.host_charge not in HOST_FF_CHARGES[self.host_ff]
+        ):
+            errs.append(
+                f"host_charge {self.host_charge!r} is not valid with host_ff "
+                f"{self.host_ff}; valid: {list(HOST_FF_CHARGES[self.host_ff])}"
+            )
         if self.guest_ff not in GUEST_FFS:
             errs.append(f"guest_ff {self.guest_ff!r} not in {list(GUEST_FFS)}")
         elif self.guest_charge not in GUEST_FF_CHARGES[self.guest_ff]:
