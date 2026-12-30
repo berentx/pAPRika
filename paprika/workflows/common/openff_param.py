@@ -289,6 +289,14 @@ _STATIC_RESERVED = {
     "Cl-",
     "K+",
     "Li+",
+    # Amber ion/special types whose atomic mass differs from their first letter
+    # (e.g. C0=Ca2+, H3=F-, NH=NH4+, IB/IM/IP=ions).
+    "C0",
+    "H3",
+    "NH",
+    "IB",
+    "IM",
+    "IP",
 } | _ELEMENT_SYMBOLS_2CHAR
 GLYCAM04_DAT = (
     Path(__file__).resolve().parents[1] / "apr" / "data" / "q4md" / "glycam04.dat"
@@ -321,30 +329,59 @@ def _amber_parm_dir():
     return next((c for c in cands if c.is_dir()), None)
 
 
-def _mass_types(path: Path) -> set:
-    """Atom types of the MASS block of a parm .dat (after the title line) or
-    frcmod (after `MASS`) file."""
+_FIRST_LETTER_STD_MASS = {
+    "c": 12.01,
+    "h": 1.008,
+    "n": 14.01,
+    "o": 16.00,
+    "s": 32.06,
+    "p": 30.97,
+    "f": 19.00,
+    "b": 10.81,
+    "i": 126.90,
+}
+
+
+def _mass_types(path: Path) -> dict[str, set[float]]:
+    """Map exact-case atom types in the MASS block of a parm .dat or frcmod
+    file to their declared atomic masses."""
     lines = Path(path).read_text(errors="replace").splitlines()
     if path.suffix == ".dat":
         start = 1
     else:
         idx = [i for i, ln in enumerate(lines) if ln.strip().upper().startswith("MASS")]
         if not idx:
-            return set()
+            return {}
         start = idx[0] + 1
-    out = set()
+    out: dict[str, set[float]] = {}
     for ln in lines[start:]:
         if not ln.strip():
             break
         t = ln[:2].strip()
-        if t:
-            out.add(t)
+        if not t:
+            continue
+        parts = ln.split()
+        masses = out.setdefault(t, set())
+        if len(parts) >= 2:
+            try:
+                masses.add(float(parts[1]))
+            except ValueError:
+                pass
     return out
 
 
-def reserved_types() -> set:
-    """Atom types already defined by the parameter sets a build may load."""
-    out = set(_STATIC_RESERVED)
+def _amber_reserved_info() -> tuple[set[str], set[str]]:
+    """Return ``(exact_types, ci_element_mismatch)`` across bundled + AmberTools
+    parameter files.
+
+    ``exact_types`` holds every exact-case atom type (case-sensitive in tleap's
+    MASS/BOND/ANGLE/DIHE/NONBON tables). ``ci_element_mismatch`` holds
+    lowercased types whose element differs from their first letter (or static
+    2-letter element/water/ion symbols), which must be blocked case-insensitively
+    because tleap's ``addAtomTypes`` element table is case-insensitive.
+    """
+    exact = set(_STATIC_RESERVED)
+    ci_mismatch = {t.lower() for t in _STATIC_RESERVED}
     files = [GLYCAM04_DAT]
     pdir = _amber_parm_dir()
     if pdir is not None:
@@ -352,41 +389,119 @@ def reserved_types() -> set:
         for g in _PARM_GLOBS:
             files += sorted(pdir.glob(g))
     for f in files:
-        if Path(f).is_file():
-            out |= _mass_types(Path(f))
-    return out
+        if not Path(f).is_file():
+            continue
+        for t, masses in _mass_types(Path(f)).items():
+            exact.add(t)
+            std = _FIRST_LETTER_STD_MASS.get(t[0].lower())
+            if std is None or any(abs(m - std) > 2.0 for m in masses):
+                ci_mismatch.add(t.lower())
+    return exact, ci_mismatch
 
 
-def allocate_types(elements, reserved=None) -> list:
+def reserved_types() -> set:
+    """Atom types already defined by the parameter sets a build may load."""
+    return _amber_reserved_info()[0]
+
+
+def allocate_types(elements, reserved=None, extra_reserved=None) -> list:
     """One new 2-character atom type per entry of `elements` (symbols).
 
     tleap's mol2 reader derives an atom's element — and from it the
     BONDS_INC_HYDROGEN list (SHAKE/HBonds, HMR) and GB radii — from the
     FIRST LETTER of its type, so every type starts with its element's
-    letter. tleap matches parameters case-sensitively but looks elements up
-    case-insensitively, so a type may not equal any reserved type ignoring
-    case, nor another new type of a different element ignoring case."""
-    reserved_l = {
-        t.lower() for t in (reserved_types() if reserved is None else reserved)
-    }
+    letter. tleap matches parameters case-sensitively (MASS/BOND/ANGLE/DIHE/
+    NONBON) but looks elements up case-insensitively via ``addAtomTypes``.
+
+    When ``reserved`` is given explicitly, it is treated as case-insensitively
+    blocked (preserving strict caller-supplied exclusions). When ``reserved``
+    is None (default), Amber parameter types are checked exact-case while
+    cross-element Amber types, 2-letter chemical element symbols, and
+    ``extra_reserved`` (e.g. a host's custom OpenFF types) are blocked
+    case-insensitively, giving 20+ disjoint case-insensitive slots per element
+    even alongside GAFF2 + Lipid21 + GLYCAM04 + parm99."""
+    extra_l = {t.lower() for t in (extra_reserved or ())}
+    if reserved is not None:
+        reserved_l = {t.lower() for t in reserved} | extra_l
+        taken: dict = {}  # lowercase → element
+        out = []
+        for el in elements:
+            letter = el[0]
+            for t in (
+                c + x for c in (letter.lower(), letter.upper()) for x in TYPE_SUFFIXES
+            ):
+                tl = t.lower()
+                if tl in reserved_l or taken.get(tl, el) != el or t in out:
+                    continue
+                taken[tl] = el
+                out.append(t)
+                break
+            else:
+                raise OpenFFError(
+                    f"no free 2-character atom type left for element {el} "
+                    f"({sum(1 for e in elements if e == el)} needed)"
+                )
+        return out
+
+    amber_exact, amber_ci_mismatch = _amber_reserved_info()
+    amber_l = {t.lower() for t in amber_exact}
     taken: dict = {}  # lowercase → element
     out = []
     for el in elements:
         letter = el[0]
-        for t in (
+        all_cands = [
             c + x for c in (letter.lower(), letter.upper()) for x in TYPE_SUFFIXES
-        ):
-            tl = t.lower()
-            if tl in reserved_l or taken.get(tl, el) != el or t in out:
-                continue
-            taken[tl] = el
-            out.append(t)
-            break
-        else:
+        ]
+        # Tier 1: unused even ignoring case in Amber and not yet used here.
+        # Tier 2 (1-letter elements only): exact-case unused in Amber, same-
+        #   element safe (e.g. `cb`/`C1` alongside Amber's `CB`/`c1`), and
+        #   distinct lowercase key.
+        # Tier 3: allow another casing of a lowercase key already assigned to
+        #   the same element in this molecule.
+        is_single = len(el) == 1
+        tiers = [
+            lambda t, tl: (
+                t not in amber_exact
+                and tl not in amber_l
+                and tl not in extra_l
+                and tl not in taken
+            ),
+            *(
+                [
+                    lambda t, tl: (
+                        t not in amber_exact
+                        and tl not in amber_ci_mismatch
+                        and tl not in extra_l
+                        and tl not in taken
+                    )
+                ]
+                if is_single
+                else []
+            ),
+            lambda t, tl, _el=el, _single=is_single: (
+                t not in amber_exact
+                and tl not in (amber_ci_mismatch if _single else amber_l)
+                and tl not in extra_l
+                and taken.get(tl, _el) == _el
+                and t not in out
+            ),
+        ]
+        chosen = None
+        for ok in tiers:
+            for t in all_cands:
+                tl = t.lower()
+                if ok(t, tl):
+                    chosen = t
+                    break
+            if chosen is not None:
+                break
+        if chosen is None:
             raise OpenFFError(
                 f"no free 2-character atom type left for element {el} "
                 f"({sum(1 for e in elements if e == el)} needed)"
             )
+        taken[chosen.lower()] = el
+        out.append(chosen)
     return out
 
 
@@ -588,6 +703,7 @@ def prmtop_to_tleap(
     rdmol=None,
     prefix: str = "guest",
     reserved=None,
+    extra_reserved=None,
 ) -> dict:
     """Rewrite an Amber prmtop of ONE small molecule as a tleap template:
     `<prefix>.mol2`, `<prefix>.frcmod` and `leap_lines.json` in `out_dir`.
@@ -618,7 +734,9 @@ def prmtop_to_tleap(
         zip(
             first,
             allocate_types(
-                [ELEMENTS[a.atomic_number] for a in first.values()], reserved
+                [ELEMENTS[a.atomic_number] for a in first.values()],
+                reserved=reserved,
+                extra_reserved=extra_reserved,
             ),
         )
     )
@@ -764,6 +882,7 @@ def openff_template(
     forcefield: str = DEFAULT_FORCEFIELD,
     prefix: str = "guest",
     reserved=None,
+    extra_reserved=None,
 ) -> dict:
     """OpenFF tleap template for an RDKit molecule (explicit H, 3D; atom
     order kept): Interchange → prmtop → `prefix`.mol2/.frcmod +
@@ -788,6 +907,7 @@ def openff_template(
         rdmol=rdmol,
         prefix=prefix,
         reserved=reserved,
+        extra_reserved=extra_reserved,
     )
     out["meta"] = meta
     for w in out["warnings"]:

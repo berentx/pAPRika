@@ -53,7 +53,23 @@ def test_reserved_types_include_bundled_glycam_and_static():
     assert "CG" in r  # glycam04 (bundled)
     # 2-char chemical element symbols must be reserved so tleap never maps a
     # carbon type like 'Cl' to ATOMIC_NUMBER=17
-    assert {"Cl", "Ca", "Na", "Os", "He"} <= r
+    assert {"Cl", "Ca", "Na", "Os", "He", "C0"} <= r
+
+
+def test_allocate_types_host_and_guest_many_carbons_disjoint():
+    """Substituted host + steroid guest both using OpenFF can need 10+ carbon
+    types combined; exact-case Amber checking + case-insensitive extra_reserved
+    keeps host and guest disjoint while avoiding cross-element collisions."""
+    amber_exact = op.reserved_types()
+    host_c = op.allocate_types(["C"] * 10 + ["H"] * 8 + ["O"] * 4)
+    guest_c = op.allocate_types(
+        ["C"] * 10 + ["H"] * 8 + ["O"] * 2, extra_reserved=set(host_c)
+    )
+    assert not (set(host_c) & amber_exact)
+    assert not (set(guest_c) & amber_exact)
+    assert not ({t.lower() for t in host_c} & {t.lower() for t in guest_c})
+    for t in host_c + guest_c:
+        assert t.lower() not in {"cl", "ca", "c0", "h3", "ow", "hw"}
 
 
 # ── prmtop → tleap round trip (no OpenFF needed) ─────────────────────────────

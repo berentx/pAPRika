@@ -600,14 +600,14 @@ def parametrize_guest(cfg, P, guest_path: Path, par_dir: Path) -> tuple[Path, Pa
             shutil.copy(tpl_frcmod, out_frcmod)
             splice_mol2_charges(tpl_mol2, out_mol2, q, Chem.GetFormalCharge(mol))
         else:
-            from .openff_param import mol2_atom_types, openff_template, reserved_types
+            from .openff_param import mol2_atom_types, openff_template
 
             # Avoid colliding with any custom atom types already allocated for
             # the host (e.g. when both host and guest use OpenFF).
             extra_reserved = None
             host_mol2 = P.host_par_dir / "host.mol2"
             if host_mol2.exists():
-                extra_reserved = reserved_types() | mol2_atom_types(host_mol2)
+                extra_reserved = mol2_atom_types(host_mol2)
             out = openff_template(
                 mol,
                 mol2_atom_names(tpl_mol2),
@@ -616,7 +616,7 @@ def parametrize_guest(cfg, P, guest_path: Path, par_dir: Path) -> tuple[Path, Pa
                 charges=q,
                 forcefield=OPENFF_FORCEFIELDS[cfg.guest_ff],
                 prefix="guest",
-                reserved=extra_reserved,
+                extra_reserved=extra_reserved,
             )
             if out["warnings"]:
                 (par_dir / "openff_warnings.txt").write_text(
