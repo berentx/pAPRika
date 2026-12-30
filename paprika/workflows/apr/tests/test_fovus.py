@@ -411,3 +411,41 @@ def test_resolve_image_path_defaults_to_storage_tar():
     )
     script = render_run_script()
     assert f'IMAGE="${{IMAGE:-{DEFAULT_IMAGE}}}"' in script
+
+
+def test_prepare_job_omits_default_post_b9b8bf8_keys(tmp_path):
+    proj = _make_project(tmp_path, "compat")
+    out = prepare_job([proj], tmp_path / "out_compat")
+    staged = yaml.safe_load((out / "job" / "compat" / "config.yml").read_text())
+    post_keys = {
+        "cosolute",
+        "cosolute_resname",
+        "cosolute_mol2",
+        "cosolute_frcmod",
+        "cosolute_wall_enabled",
+        "cosolute_wall_distance_ang",
+        "cosolute_wall_k",
+        "guest_conformational",
+        "guest_fc",
+        "pool_release",
+        "rest2_hot_host",
+        "rest2_ramp_phase",
+        "host_ff",
+        "host_charge",
+        "guest_ff",
+        "guest_charge",
+        "resp_conformers",
+        "resp_backend",
+    }
+    assert not (set(staged) & post_keys)
+    # Explicit non-default values stay so older images fail loudly rather than
+    # silently dropping a requested feature.
+    proj_custom = _make_project(
+        tmp_path,
+        "custom_rest2",
+        extra_cfg={"rest2_hot_host": "all", "rest2_ramp_phase": "attach"},
+    )
+    out2 = prepare_job([proj_custom], tmp_path / "out_custom")
+    staged2 = yaml.safe_load((out2 / "job" / "custom_rest2" / "config.yml").read_text())
+    assert staged2["rest2_hot_host"] == "all"
+    assert staged2["rest2_ramp_phase"] == "attach"

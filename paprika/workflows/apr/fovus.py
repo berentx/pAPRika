@@ -292,10 +292,30 @@ def _copy_inputs_and_rewrite(
     """Copy all input files referenced by ``cfg`` into ``task_dir`` and return
     a portable YAML-ready config dict with relative filenames."""
     data = {k: v for k, v in cfg.to_dict().items() if k not in INTERNAL_FIELDS}
-    # Omit default-false pool_release so staged configs remain compatible with
-    # container images built prior to pool_release support (e.g., b9b8bf8).
+    # Omit default-valued post-b9b8bf8 fields so staged configs remain
+    # compatible with DEFAULT_IMAGE (20261214-b9b8bf8) when those features are
+    # unused; non-default values stay in config.yml so older images fail loudly
+    # rather than silently ignoring them.
     if not data.get("pool_release"):
         data.pop("pool_release", None)
+    if not data.get("cosolute"):
+        for k in (
+            "cosolute",
+            "cosolute_resname",
+            "cosolute_mol2",
+            "cosolute_frcmod",
+            "cosolute_wall_enabled",
+            "cosolute_wall_distance_ang",
+            "cosolute_wall_k",
+        ):
+            data.pop(k, None)
+    if not data.get("guest_conformational"):
+        data.pop("guest_conformational", None)
+        data.pop("guest_fc", None)
+    if data.get("rest2_hot_host", "none") == "none":
+        data.pop("rest2_hot_host", None)
+    if data.get("rest2_ramp_phase", "pull") == "pull":
+        data.pop("rest2_ramp_phase", None)
     used_names: dict[str, Path] = {}
 
     for field in INPUT_FIELDS:
