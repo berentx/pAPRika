@@ -72,6 +72,16 @@ def test_allocate_types_host_and_guest_many_carbons_disjoint():
         assert t.lower() not in {"cl", "ca", "c0", "h3", "ow", "hw"}
 
 
+def test_bond_orders_kekulized_for_charged_heteroaromatic():
+    """Cationic imidazolium rings must emit explicit kekulized 1/2 bonds rather
+    than 'ar' so RDKit's mol2 reader can parse them without formal charges."""
+    m = _rdmol("C[n+]1ccn(C)c1")
+    orders = op._bond_orders(m)
+    assert orders
+    assert "ar" not in orders.values()
+    assert {"1", "2"} <= set(orders.values())
+
+
 # ── prmtop → tleap round trip (no OpenFF needed) ─────────────────────────────
 
 

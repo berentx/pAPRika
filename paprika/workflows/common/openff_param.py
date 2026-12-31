@@ -516,11 +516,24 @@ def _hybridization(atom) -> str:
 
 
 def _bond_orders(rdmol) -> dict:
-    """{(i, j): mol2 bond type} from an RDKit molecule (i < j)."""
+    """{(i, j): mol2 bond type} from an RDKit molecule (i < j).
+
+    Writes explicit kekulized bond orders (``"1"``/``"2"``/``"3"``) rather than
+    ``"ar"`` so RDKit's mol2 reader (used by ``match_atom_names``) can parse
+    charged heteroaromatics (e.g. imidazolium/pyridinium rings) whose formal
+    charges are not represented in TRIPOS mol2.
+    """
     out = {}
     if rdmol is None:
         return out
-    for b in rdmol.GetBonds():
+    from rdkit import Chem
+
+    m = Chem.Mol(rdmol)
+    try:
+        Chem.Kekulize(m, clearAromaticFlags=True)
+    except Exception:
+        m = rdmol
+    for b in m.GetBonds():
         i, j = sorted((b.GetBeginAtomIdx(), b.GetEndAtomIdx()))
         if b.GetIsAromatic():
             out[(i, j)] = "ar"
